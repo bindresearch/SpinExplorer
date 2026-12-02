@@ -285,7 +285,7 @@ class SharedFormatting:
         self.scaling_by_number.Bind(wx.EVT_CHECKBOX, self.on_scaling_checkbox)
 
         if self.params.include_scaling == True:
-            self.scaling_NS_checkbox.SetValue(True)
+            self.scaling_NS_checkbox.SetValue(False)
             if self.nmrdata.spectrometer == "Bruker":
                 self.scaling_NC.SetValue(True)
         self.scaling_by_number.SetValue(True)
