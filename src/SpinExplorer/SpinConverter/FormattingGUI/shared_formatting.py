@@ -873,7 +873,13 @@ class SharedFormatting:
                     with open(file, 'r') as f:
                         lines = f.readlines()
                         for line in lines:
-                            list_of_values.append(float(line.split('\n')[0]))
+                            if('watt' in line.lower()):
+                                continue
+                            if('dB' in line.lower()):
+                                continue
+                            if('ppm' in line.lower()):
+                                continue
+                            list_of_values.append(float(line.split('\n')[0].replace('u','').replace('m','').replace('s','')))
 
                 except:
                     dlg2 = wx.MessageDialog(
