@@ -189,8 +189,11 @@ class fit_peaks():
         for peak_index in self.peaklist_frame.selected_peak_indexes:
             peaklist_dict = self.peaklist_frame.peak_list_dictionary[self.peaklist_frame.current_peaklist_box.GetValue()]
 
+
+
             x_init = peaklist_dict['shift1'][peak_index]
             y_init = peaklist_dict['shift2'][peak_index]
+
 
             x_init_arg = np.argmin(np.abs(self.selected_xvalues-x_init))
             y_init_arg = np.argmin(np.abs(self.selected_yvalues-y_init))
@@ -213,7 +216,7 @@ class fit_peaks():
             sigma_x_values.append(sigma_x_init)
             sigma_y_values.append(sigma_y_init)
 
-            peaks.append([intensity, x_init, y_init, sigma_x_init, sigma_y_init])
+            peaks.append([intensity, x_init, y_init, sigma_x_init, sigma_y_init, peak_index])
 
             lower_bounds.append([0,x_init-0.25*sigma_x_init, y_init-0.25*sigma_y_init, 0, 0])
             upper_bounds.append([intensity*10,x_init+0.25*sigma_x_init, y_init+0.25*sigma_y_init, sigma_x_init*2, sigma_y_init*2])
@@ -260,6 +263,7 @@ class fit_peaks():
     def perform_fit(self, clusters, cluster_lower_bounds, cluster_upper_bounds, sigma_x_cluster, sigma_y_cluster):
 
         self.popt = []
+        self.indexes_new = []
 
 
         for k, cluster in enumerate(clusters):
@@ -267,7 +271,7 @@ class fit_peaks():
             upper = []
             lower = []
             for c in cluster:
-                p0+=list(c)
+                p0+=list(c[:-1])
                 if(sigma_x_cluster!=999):
                     if(len(cluster)>1):
                         p0[-2] = sigma_x_cluster
@@ -285,6 +289,10 @@ class fit_peaks():
             
             popt, pcov = curve_fit(model, xdata_to_fit, zdata_to_fit, p0=p0, maxfev=10000, bounds=(lower, upper))
             self.popt+=list(popt)
+            for i in range(len(cluster)):
+                self.indexes_new.append(cluster[i][-1])
+                # print(cluster[i])
+                # print(popt[i*5:i*5+4])
             zfit = self.n_gaussians_2d((self.Y.ravel(), self.X.ravel()), *popt, n=len(cluster)).reshape(self.X.shape)# your Gaussian fitting routine
             self.z_fit += zfit
     
@@ -423,15 +431,10 @@ class fit_peaks():
                 
             # Find initial parameters for the fit
             peaks, lower_bounds, upper_bounds, sigma_x_cluster, sigma_y_cluster, sigma_x_values, sigma_y_values = self.get_peaks_for_fitting()
-
-
             self.sigma_x_cluster = sigma_x_cluster
             self.sigma_y_cluster = sigma_y_cluster
-
             # Cluster selected peaks
             clusters, cluster_lower_bounds, cluster_upper_bounds, core_points, core_labels = self.cluster_centres(peaks, lower_bounds, upper_bounds, sigma_x_cluster, sigma_y_cluster, sigma_x_values, sigma_y_values)
-            
-
             self.fit_clusters_to_data(clusters, cluster_lower_bounds, cluster_upper_bounds)
         
         except:
@@ -699,18 +702,15 @@ class fit_peaks_2D_window(wx.Frame):
             # the linewidths which are being filled in here
             self.peaklist_frame.pad_peaklist(self.current_peaklist)
             dictionary = self.peaklist_frame.peak_list_dictionary[self.current_peaklist]
-
             peak_names = []
-            for j in range(len(self.selected_peak_indexes)):
-                selected_peak_index = self.selected_peak_indexes[j]
+            for j in range(len(self.fit_selected.indexes_new)):
+                selected_peak_index = int(self.fit_selected.indexes_new[j])
                 shift1 = self.shifts1[j]
                 shift2 = self.shifts2[j]
                 intensity = self.intensities[j]
-
                 dictionary['shift1'][selected_peak_index] = shift1
                 dictionary['shift2'][selected_peak_index] = shift2
                 dictionary['intensity'][selected_peak_index] = intensity
-
                 # The fitted linewidth of the peak in each dimension
                 self.peaklist_frame.set_peak_linewidths(
                     self.current_peaklist,
@@ -718,12 +718,9 @@ class fit_peaks_2D_window(wx.Frame):
                     self.linewidths1[j],
                     self.linewidths2[j],
                 )
-
                 peak_names.append(dictionary['peak_name'][selected_peak_index])
-
             self.peaklist_frame.AddToTable()
             self.peaklist_frame.main_frame.OnMinContour2D(wx.EVT_BUTTON, textcontrol=True)
-
             self.acknowledge_fit(peak_names)
 
         except:
@@ -821,7 +818,8 @@ class fit_peaks_2D_window(wx.Frame):
         self.linewidths1 = []
         self.linewidths2 = []
         hz_per_ppm = self.peaklist_frame.find_hz_per_ppm(self.current_peaklist)
-        for j, peak_index in enumerate(self.selected_peak_indexes):
+        # for j, peak_index in enumerate(self.selected_peak_indexes):
+        for j, peak_index in enumerate(self.fit_selected.indexes_new):
             self.shifts1.append(self.popt[j*5+1])
             self.shifts2.append(self.popt[j*5+2])
             self.intensities.append(self.popt[j*5])
@@ -873,7 +871,7 @@ class fit_peaks_2D_window(wx.Frame):
 
 
                     peakname = (
-                        dictionary["peak_name"][self.selected_peak_indexes[index]]
+                        dictionary["peak_name"][int(self.fit_selected.indexes_new[index])]
                     )
                     x = self.shifts1[index]
                     y = self.shifts2[index]
