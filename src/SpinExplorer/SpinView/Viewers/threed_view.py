@@ -16,6 +16,7 @@ from SpinExplorer.SpinView.Viewers.overlays import ReadProjection
 from SpinExplorer.SpinView.Viewers.twod_view import TwoDViewer
 
 from SpinExplorer.SpinView.Peaks.peaks import PeakListWindow3D
+from SpinExplorer.SpinView.Peaks.pseudo3d_fit import Pseudo3DFitBore
 from SpinExplorer.SpinView.config import *
 
 
@@ -437,6 +438,10 @@ class ThreeDViewer(wx.Panel):
         self.show_bore_button = wx.Button(self, label="Show Bore", size=(120, 30))
         self.show_bore_button.Bind(wx.EVT_BUTTON, self.OnShowBoreButton)
 
+        # Create a button to fit 2D peaks globally through a pseudo-3D
+        self.pseudo_fit_button = wx.Button(self, label="Pseudo-3D Fit", size=(120, 30))
+        self.pseudo_fit_button.Bind(wx.EVT_BUTTON, self.OnPseudo3DFitButton)
+
         # Create a button to show/hide options
         self.show_hide_button = wx.Button(self, label="Hide Options", size=(120, 30))
         self.show_hide_button.Bind(wx.EVT_BUTTON, self.OnHideButton)
@@ -467,6 +472,8 @@ class ThreeDViewer(wx.Panel):
         self.button_sizer.Add(self.reprocess_button)
         self.button_sizer.AddSpacer(5)
         self.button_sizer.Add(self.show_bore_button)
+        self.button_sizer.AddSpacer(5)
+        self.button_sizer.Add(self.pseudo_fit_button)
         self.button_sizer.AddSpacer(5)
         self.button_sizer.Add(self.show_hide_button)
         right_right_sizer.Add(self.button_sizer)
@@ -585,6 +592,11 @@ class ThreeDViewer(wx.Panel):
             title="SpinBore - " + self.parent.title, projection=projection, parent=self
         )
         frame.Show()
+
+    def OnPseudo3DFitButton(self, event):
+        # Open a window for fitting 2D peaks through the planes of a pseudo-3D.
+        # The pseudo dimension is the Z dimension of the current orientation
+        Pseudo3DFitBore(title="Pseudo-3D Fit - " + self.parent.title, parent=self)
 
     def OnOrientationCombo(self, event):
         self.nmrdata.data = self.data_original

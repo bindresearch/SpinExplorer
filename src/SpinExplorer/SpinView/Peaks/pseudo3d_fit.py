@@ -1,0 +1,3554 @@
+"""
+Global fitting of 2D peaks through the planes of a pseudo-3D spectrum
+(relaxation series or CPMG relaxation dispersion).
+
+The position and linewidths of each peak are the same in every plane and are
+fitted globally, only the intensity of each peak changes from plane to plane.
+"""
+
+import os
+import re
+import datetime
+import warnings
+
+import numpy as np
+import wx
+import wx.grid as gridlib
+import matplotlib
+
+matplotlib.use("wxAgg")
+from matplotlib.backends.backend_wxagg import FigureCanvasWxAgg as FigCanvas
+from matplotlib.backends.backend_wxagg import (
+    NavigationToolbar2WxAgg as NavigationToolbar,
+)
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+import matplotlib.patches as patches
+from scipy.optimize import least_squares, curve_fit
+
+from SpinExplorer.SpinView.UI_objects.UI_tools import FloatSlider
+from SpinExplorer.SpinView.Peaks.peaks import (
+    pick_peaks,
+    find_pick_thresholds,
+    find_axis_column_label,
+)
+
+
+# Full width at half maximum of a Gaussian in units of its standard deviation
+FWHM_FACTOR = 2 * np.sqrt(2 * np.log(2))
+
+# Peaks closer than this (in units of their linewidth sigma) are fitted together
+CLUSTER_DISTANCE = 5.0
+
+# Each cluster is fitted over its peaks +/- this many sigma
+REGION_MARGIN = 2.0
+
+RELAXATION = "Relaxation (exponential decay)"
+CPMG = "CPMG relaxation dispersion"
+
+# Units which may follow a value in a delay list (e.g. a Bruker vdlist)
+VALUE_UNITS = {"": 1.0, "s": 1.0, "m": 1e-3, "ms": 1e-3, "u": 1e-6, "us": 1e-6}
+
+
+class FitCancelled(Exception):
+    """Raised when the user stops a fit from the progress dialog."""
+
+
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+
+
+def parse_value_list(text):
+    """
+    The numbers in a list of delays or CPMG frequencies. They can be separated
+    by commas, semicolons, spaces or new lines, and may carry a unit (s, ms, m,
+    us, u) as in a Bruker vdlist. Anything after a # on a line is ignored.
+    """
+    lines = [line.split("#")[0] for line in str(text).splitlines()]
+    values = []
+    for token in re.split(r"[\s,;]+", " ".join(lines).strip()):
+        if token == "":
+            continue
+        match = re.fullmatch(
+            r"([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)([a-zA-Z]*)", token
+        )
+        if match is None:
+            raise ValueError("'{}' is not a number".format(token))
+        unit = match.group(2).lower()
+        if unit not in VALUE_UNITS:
+            raise ValueError("'{}' has a unit which is not understood".format(token))
+        values.append(float(match.group(1)) * VALUE_UNITS[unit])
+
+    return np.array(values, dtype=float)
+
+
+def format_number(value, digits=4):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return "nan"
+    if not np.isfinite(value):
+        return "nan"
+    return "{:.{}g}".format(value, digits)
+
+
+def format_with_error(value, error):
+    return "{} \u00b1 {}".format(format_number(value), format_number(error, 2))
+
+
+def safe_file_name(name):
+    return re.sub(r"[^\w.\-]+", "_", str(name)) or "peak"
+
+
+def navigation_active(toolbar):
+    """Whether the pan or zoom tool of a matplotlib toolbar is on."""
+    return str(getattr(toolbar, "mode", "")).lower() not in ["", "none"]
+
+# Formats the plots are saved in, each into a folder of its own
+PLOT_FORMATS = ["png", "pdf", "svg"]
+
+
+def turn_off_navigation(toolbar):
+    """Turn off the pan or zoom tool of a matplotlib toolbar, if one is on."""
+    mode = str(getattr(toolbar, "mode", "")).lower()
+    try:
+        if "pan" in mode:
+            toolbar.pan()
+        elif "zoom" in mode:
+            toolbar.zoom()
+    except Exception:
+        pass
+
+
+def walk_to_local_maximum(plane, i, j):
+    """
+    Walk uphill (in absolute intensity, so negative peaks work too) from point
+    (i, j) of a 2D plane to the nearest local maximum, including diagonals.
+    """
+    values = np.abs(np.asarray(plane))
+    rows, columns = values.shape
+    while True:
+        best, best_value = (i, j), values[i, j]
+        for a in range(max(i - 1, 0), min(i + 2, rows)):
+            for b in range(max(j - 1, 0), min(j + 2, columns)):
+                if values[a, b] > best_value:
+                    best, best_value = (a, b), values[a, b]
+        if best == (i, j):
+            return i, j
+        i, j = best
+
+
+def save_figure(figure, folder, name):
+    """Save a figure as png, pdf and svg, each into a subfolder of the folder given."""
+    for extension in PLOT_FORMATS:
+        subfolder = os.path.join(folder, extension)
+        os.makedirs(subfolder, exist_ok=True)
+        figure.savefig(os.path.join(subfolder, name + "." + extension), dpi=150)
+
+
+def index_range(values, low, high):
+    """
+    The slice of an axis (which may run either way) covering low to high,
+    including both ends.
+    """
+    values = np.asarray(values)
+    i1 = int(np.argmin(np.abs(values - low)))
+    i2 = int(np.argmin(np.abs(values - high)))
+    a, b = sorted([i1, i2])
+    return a, b + 1
+
+
+def estimate_sigma_1d(profile, centre, coords, fraction=np.exp(-0.5)):
+    """
+    Estimate the Gaussian sigma of a 1D profile by walking out from the centre
+    to where the profile falls to exp(-1/2) of its value (1 sigma). Negative
+    peaks are handled by turning the profile over. None if no crossing is found.
+    """
+    profile = np.asarray(profile, dtype=float)
+    coords = np.asarray(coords, dtype=float)
+    if len(profile) < 3 or profile[centre] == 0:
+        return None
+
+    profile = profile * np.sign(profile[centre])
+    target = fraction * profile[centre]
+
+    widths = []
+    for step in (-1, 1):
+        i = centre
+        while 0 <= i + step < len(profile):
+            a, b = profile[i], profile[i + step]
+            if a >= target >= b:
+                t = 0.0 if a == b else (a - target) / (a - b)
+                crossing = coords[i] + t * (coords[i + step] - coords[i])
+                widths.append(abs(crossing - coords[centre]))
+                break
+            i += step
+
+    if len(widths) == 0:
+        return None
+    return float(np.median(widths))
+
+
+def cluster_peaks(x, y, sigma_x, sigma_y, distance):
+    """
+    Group peaks which are closer than the distance given (in units of the
+    median linewidth in each dimension), with single linkage.
+    """
+    n = len(x)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    sx = np.median(sigma_x)
+    sy = np.median(sigma_y)
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = np.hypot((x[i] - x[j]) / sx, (y[i] - y[j]) / sy)
+            if d < distance:
+                parent[find(i)] = find(j)
+
+    groups = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    return list(groups.values())
+
+
+# --------------------------------------------------------------------------- #
+# The global fit
+# --------------------------------------------------------------------------- #
+
+
+class GlobalFitResult:
+    """Everything which comes out of a global pseudo-3D fit."""
+
+    def __init__(self, **values):
+        self.__dict__.update(values)
+
+
+class GlobalPseudo3DFit:
+    """
+    Fit 2D Gaussians to a set of peaks in every plane of a pseudo-3D at once.
+
+    data has the shape (planes, x, y), with data[z][i, j] at x_values[i],
+    y_values[j], the same layout the 3D viewer uses. Each peak has a position
+    and two linewidths which are shared by all planes, and an amplitude for
+    each plane. For any trial position and linewidths the best amplitudes in
+    every plane follow from a linear least squares solve (variable projection),
+    so only four parameters per peak are optimised.
+    """
+
+    def __init__(self, data, x_values, y_values, peaks, region=None):
+        self.data = data
+        self.x_values = np.asarray(x_values, dtype=float)
+        self.y_values = np.asarray(y_values, dtype=float)
+        self.peaks = peaks
+        self.region = region
+        self.dx = abs(self.x_values[1] - self.x_values[0])
+        self.dy = abs(self.y_values[1] - self.y_values[0])
+
+    def find_plane_noise(self):
+        """
+        A robust estimate of the RMS noise of each plane from the median
+        absolute deviation. Most points of a 2D plane are noise, so the peaks
+        hardly affect it.
+        """
+        noise = []
+        for plane in self.data:
+            plane = np.real(plane)
+            noise.append(1.4826 * np.median(np.abs(plane - np.median(plane))))
+        return np.array(noise, dtype=float)
+
+    def find_reference_plane(self):
+        """The plane with the most signal, used for the starting linewidths."""
+        totals = [np.sum(np.abs(np.real(plane))) for plane in self.data]
+        return int(np.argmax(totals))
+
+    def find_initial_widths(self, x0, y0):
+        plane = np.real(self.data[self.find_reference_plane()])
+        sx, sy = [], []
+        for x, y in zip(x0, y0):
+            i = int(np.argmin(np.abs(self.x_values - x)))
+            j = int(np.argmin(np.abs(self.y_values - y)))
+            sx.append(estimate_sigma_1d(plane[:, j], i, self.x_values))
+            sy.append(estimate_sigma_1d(plane[i, :], j, self.y_values))
+
+        def tidy(widths, spacing):
+            valid = [w for w in widths if w is not None and np.isfinite(w) and w > 0]
+            median = np.median(valid) if len(valid) > 0 else 2 * spacing
+            median = max(median, 0.5 * spacing)
+            tidied = []
+            for w in widths:
+                if w is None or not np.isfinite(w) or w <= 0:
+                    w = median
+                tidied.append(float(np.clip(w, 0.5 * spacing, 4 * median)))
+            return np.array(tidied)
+
+        return tidy(sx, self.dx), tidy(sy, self.dy)
+
+    def fit_cluster(self, members, x0, y0, sx0, sy0):
+        nx, ny = len(self.x_values), len(self.y_values)
+
+        xmin = np.min(x0[members] - REGION_MARGIN * sx0[members])
+        xmax = np.max(x0[members] + REGION_MARGIN * sx0[members])
+        ymin = np.min(y0[members] - REGION_MARGIN * sy0[members])
+        ymax = np.max(y0[members] + REGION_MARGIN * sy0[members])
+        x1, x2 = index_range(self.x_values, xmin, xmax)
+        y1, y2 = index_range(self.y_values, ymin, ymax)
+        while x2 - x1 < 3 and (x1 > 0 or x2 < nx):
+            x1, x2 = max(0, x1 - 1), min(nx, x2 + 1)
+        while y2 - y1 < 3 and (y1 > 0 or y2 < ny):
+            y1, y2 = max(0, y1 - 1), min(ny, y2 + 1)
+
+        sub = np.asarray(np.real(self.data[:, x1:x2, y1:y2]), dtype=float)
+        nz = sub.shape[0]
+        Z = sub.reshape(nz, -1).T  # (points, planes)
+
+        xg, yg = np.meshgrid(self.x_values[x1:x2], self.y_values[y1:y2], indexing="ij")
+        xf, yf = xg.ravel(), yg.ravel()
+        k = len(members)
+
+        p0, lower, upper = [], [], []
+        for m in members:
+            mx = max(0.75 * sx0[m], 2 * self.dx)
+            my = max(0.75 * sy0[m], 2 * self.dy)
+            p0 += [x0[m], y0[m], sx0[m], sy0[m]]
+            lower += [
+                x0[m] - mx,
+                y0[m] - my,
+                max(0.25 * sx0[m], 0.3 * self.dx),
+                max(0.25 * sy0[m], 0.3 * self.dy),
+            ]
+            upper += [
+                x0[m] + mx,
+                y0[m] + my,
+                max(4 * sx0[m], 3 * self.dx),
+                max(4 * sy0[m], 3 * self.dy),
+            ]
+        p0, lower, upper = np.array(p0), np.array(lower), np.array(upper)
+        margin = 1e-9 * (upper - lower)
+        p0 = np.minimum(np.maximum(p0, lower + margin), upper - margin)
+
+        def basis(params):
+            G = np.empty((xf.size, k))
+            for n in range(k):
+                a, b, c, d = params[4 * n : 4 * n + 4]
+                G[:, n] = np.exp(-0.5 * (((xf - a) / c) ** 2 + ((yf - b) / d) ** 2))
+            return G
+
+        def residual(params):
+            G = basis(params)
+            A, *_ = np.linalg.lstsq(G, Z, rcond=None)
+            return (Z - G @ A).ravel()
+
+        solution = least_squares(residual, p0, bounds=(lower, upper), x_scale="jac")
+
+        G = basis(solution.x)
+        A, *_ = np.linalg.lstsq(G, Z, rcond=None)  # (peaks, planes)
+
+        # Uncertainty of each amplitude from the residual of its plane. This is
+        # only used when the list has no repeated values to estimate errors from
+        res = Z - G @ A
+        s2 = np.sum(res ** 2, axis=0) / max(Z.shape[0] - k, 1)
+        cov = np.linalg.pinv(G.T @ G)
+        amp_err = np.sqrt(np.outer(np.clip(np.diag(cov), 0, None), s2))
+
+        return solution.x, A, amp_err, (x1, x2, y1, y2)
+
+    def find_display_box(self, boxes, x0, y0, sx0, sy0):
+        candidates = list(boxes)
+        if self.region is not None:
+            xmin, xmax, ymin, ymax = self.region
+            candidates.append(
+                index_range(self.x_values, xmin, xmax)
+                + index_range(self.y_values, ymin, ymax)
+            )
+        if len(candidates) == 0:
+            candidates.append(
+                index_range(self.x_values, np.min(x0 - 3 * sx0), np.max(x0 + 3 * sx0))
+                + index_range(self.y_values, np.min(y0 - 3 * sy0), np.max(y0 + 3 * sy0))
+            )
+        candidates = np.array(candidates)
+        return (
+            int(candidates[:, 0].min()),
+            int(candidates[:, 1].max()),
+            int(candidates[:, 2].min()),
+            int(candidates[:, 3].max()),
+        )
+
+    def build_model(self, box, shift1, shift2, sigma1, sigma2, intensities):
+        x1, x2, y1, y2 = box
+        xs, ys = self.x_values[x1:x2], self.y_values[y1:y2]
+        model = np.zeros((self.data.shape[0], len(xs), len(ys)))
+        for p in range(len(shift1)):
+            values = [shift1[p], shift2[p], sigma1[p], sigma2[p]]
+            if not np.all(np.isfinite(values)):
+                continue
+            a, b = index_range(xs, shift1[p] - 5 * sigma1[p], shift1[p] + 5 * sigma1[p])
+            c, d = index_range(ys, shift2[p] - 5 * sigma2[p], shift2[p] + 5 * sigma2[p])
+            gx = np.exp(-0.5 * ((xs[a:b] - shift1[p]) / sigma1[p]) ** 2)
+            gy = np.exp(-0.5 * ((ys[c:d] - shift2[p]) / sigma2[p]) ** 2)
+            model[:, a:b, c:d] += intensities[p][:, None, None] * np.outer(gx, gy)[None]
+        return model
+
+    def run(self, progress=None):
+        nz = self.data.shape[0]
+        npk = len(self.peaks)
+        x0 = np.array([peak["shift1"] for peak in self.peaks], dtype=float)
+        y0 = np.array([peak["shift2"] for peak in self.peaks], dtype=float)
+        sx0, sy0 = self.find_initial_widths(x0, y0)
+
+        clusters = cluster_peaks(x0, y0, sx0, sy0, CLUSTER_DISTANCE)
+
+        shift1, shift2 = np.full(npk, np.nan), np.full(npk, np.nan)
+        sigma1, sigma2 = np.full(npk, np.nan), np.full(npk, np.nan)
+        intensities = np.full((npk, nz), np.nan)
+        fit_errors = np.full((npk, nz), np.nan)
+        boxes, failed = [], []
+
+        for c, members in enumerate(clusters):
+            if progress is not None:
+                text = "Fitting group {} of {} ({} peak{})".format(
+                    c + 1, len(clusters), len(members), "" if len(members) == 1 else "s"
+                )
+                if progress(c, len(clusters), text) == False:
+                    raise FitCancelled()
+            try:
+                params, amps, amp_err, box = self.fit_cluster(members, x0, y0, sx0, sy0)
+            except Exception as error:
+                failed.append(([self.peaks[m]["name"] for m in members], str(error)))
+                continue
+
+            for n, m in enumerate(members):
+                shift1[m], shift2[m], sigma1[m], sigma2[m] = params[4 * n : 4 * n + 4]
+                intensities[m] = amps[n]
+                fit_errors[m] = amp_err[n]
+            boxes.append(box)
+
+        if progress is not None:
+            progress(len(clusters), len(clusters), "Building the fitted spectrum")
+
+        box = self.find_display_box(boxes, x0, y0, sx0, sy0)
+        x1, x2, y1, y2 = box
+        model = self.build_model(box, shift1, shift2, sigma1, sigma2, intensities)
+
+        return GlobalFitResult(
+            names=[peak["name"] for peak in self.peaks],
+            peak_indexes=[peak["index"] for peak in self.peaks],
+            initial_shift1=x0,
+            initial_shift2=y0,
+            shift1=shift1,
+            shift2=shift2,
+            sigma1=np.abs(sigma1),
+            sigma2=np.abs(sigma2),
+            intensities=intensities,
+            fit_errors=fit_errors,
+            clusters=clusters,
+            failed=failed,
+            region=self.region,
+            x_values=self.x_values[x1:x2],
+            y_values=self.y_values[y1:y2],
+            data=np.real(self.data[:, x1:x2, y1:y2]),
+            model=model,
+            plane_noise=self.find_plane_noise(),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Analysis of the intensities along the pseudo dimension
+# --------------------------------------------------------------------------- #
+
+
+def find_duplicate_groups(values):
+    """Groups of plane indexes which share the same delay / CPMG frequency."""
+    groups, used = [], set()
+    for i, value in enumerate(values):
+        if i in used:
+            continue
+        group = [
+            j for j in range(i, len(values))
+            if np.isclose(values[j], value, rtol=1e-9, atol=1e-12)
+        ]
+        used.update(group)
+        if len(group) > 1:
+            groups.append(group)
+    return groups
+
+
+def find_duplicate_error(intensities, groups):
+    """
+    The error of an intensity, taken as the difference between the intensities
+    of two planes recorded with the same delay / CPMG frequency. With more than
+    one repeated value (or a value repeated more than twice) the mean of the
+    absolute differences is used. None when there are no repeats.
+    """
+    differences = []
+    for group in groups:
+        for a in range(len(group)):
+            for b in range(a + 1, len(group)):
+                difference = abs(intensities[group[a]] - intensities[group[b]])
+                if np.isfinite(difference):
+                    differences.append(difference)
+    if len(differences) == 0:
+        return None
+    return float(np.mean(differences))
+
+# --------------------------------------------------------------------------- #
+# Bootstrap errors
+# --------------------------------------------------------------------------- #
+
+AUTOMATIC = "Automatic"
+MONTE_CARLO = "Monte Carlo (from intensity errors)"
+RESIDUAL = "Residual resampling"
+BOOTSTRAP_METHODS = [AUTOMATIC, MONTE_CARLO, RESIDUAL]
+
+# Width of the percentile confidence intervals which are reported (%)
+CONFIDENCE = 95.0
+
+
+def percentile_interval(values):
+    tail = (100.0 - CONFIDENCE) / 2
+    low, high = np.percentile(values, [tail, 100.0 - tail])
+    return float(low), float(high)
+
+
+def empty_exponential_fit():
+    """Everything an exponential fit reports, before anything is known."""
+    return {
+        "I0": np.nan, "I0_err": np.nan, "R": np.nan, "R_err": np.nan,
+        "T": np.nan, "T_err": np.nan, "chi2_reduced": np.nan, "success": False,
+        "I0_err_cov": np.nan, "R_err_cov": np.nan, "T_err_cov": np.nan,
+        "I0_ci": (np.nan, np.nan), "R_ci": (np.nan, np.nan), "T_ci": (np.nan, np.nan),
+        "error_method": "covariance", "bootstrap_used": 0, "bootstrap_requested": 0,
+        "I0_samples": None, "R_samples": None,
+    }
+
+
+def fit_exponential(t, intensities, errors, absolute=True):
+    """
+    Fit I(t) = I0 exp(-R t), weighted by the errors when they are usable.
+    absolute=False treats the errors as relative, so the parameter errors are
+    scaled by the scatter of the points about the fit. The errors reported here
+    come from the covariance matrix; bootstrap_exponential can replace them.
+    """
+    fit = empty_exponential_fit()
+    t = np.asarray(t, dtype=float)
+    I = np.asarray(intensities, dtype=float)
+    errors = np.asarray(errors, dtype=float)
+    good = np.isfinite(t) & np.isfinite(I)
+    if good.sum() < 3:
+        return fit
+
+    sign = np.sign(I[good][np.argmax(np.abs(I[good]))]) or 1.0
+    positive = good & (I * sign > 0)
+    if positive.sum() >= 2 and np.ptp(t[positive]) > 0:
+        slope, intercept = np.polyfit(t[positive], np.log(I[positive] * sign), 1)
+        R0 = max(-slope, 1e-6 / max(np.ptp(t[good]), 1e-12))
+        I00 = sign * np.exp(intercept)
+    else:
+        R0 = 1.0 / max(np.ptp(t[good]), 1e-12)
+        I00 = I[good][np.argmax(np.abs(I[good]))]
+
+    weighted = bool(np.all(np.isfinite(errors[good])) and np.all(errors[good] > 0))
+
+    def model(t, I0, R):
+        return I0 * np.exp(-R * t)
+
+    try:
+        popt, pcov = curve_fit(
+            model, t[good], I[good], p0=[I00, R0],
+            sigma=errors[good] if weighted else None,
+            absolute_sigma=weighted and absolute, maxfev=20000,
+        )
+    except Exception:
+        return fit
+
+    perr = np.sqrt(np.clip(np.diag(pcov), 0, None))
+    dof = max(good.sum() - 2, 1)
+    residual = I[good] - model(t[good], *popt)
+    chi2 = np.sum((residual / errors[good]) ** 2) / dof if weighted else np.nan
+    R, R_err = popt[1], perr[1]
+    T = 1 / R if R != 0 else np.nan
+    T_err = R_err / R ** 2 if R != 0 else np.nan
+
+    fit.update({
+        "I0": popt[0], "I0_err": perr[0], "R": R, "R_err": R_err, "T": T, "T_err": T_err,
+        "chi2_reduced": chi2, "success": True,
+        "I0_err_cov": perr[0], "R_err_cov": R_err, "T_err_cov": T_err,
+    })
+    return fit
+
+
+def fit_exponential_batch(t, data, weights, I0_start, R_start, iterations=200):
+    """
+    Fit I = I0 exp(-R t) to many data sets at once (one per row of data) by
+    Levenberg-Marquardt, with each set starting from the best fit of the
+    measured data. Returns I0, R and whether each fit converged.
+    """
+    t = np.asarray(t, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    B = data.shape[0]
+    I0 = np.full(B, float(I0_start))
+    R = np.full(B, float(R_start))
+    lam = np.full(B, 1e-3)
+    converged = np.zeros(B, dtype=bool)
+
+    def chi2(I0, R):
+        e = np.exp(-np.outer(R, t))
+        return np.sum(w * (data - I0[:, None] * e) ** 2, axis=1)
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        current = chi2(I0, R)
+        for _ in range(iterations):
+            e = np.exp(-np.outer(R, t))
+            r = data - I0[:, None] * e
+            we = w * e
+            # Normal equations J^T W J (2x2) and J^T W r for each data set
+            a = np.sum(we * e, axis=1)
+            b = -I0 * np.sum(we * e * t, axis=1)
+            c = I0 ** 2 * np.sum(we * e * t * t, axis=1)
+            g1 = np.sum(we * r, axis=1)
+            g2 = -I0 * np.sum(we * t * r, axis=1)
+
+            a2, c2 = a * (1 + lam), c * (1 + lam)
+            det = a2 * c2 - b * b
+            usable = np.isfinite(det) & (np.abs(det) > 1e-300)
+            det = np.where(usable, det, 1.0)
+            d1 = np.where(usable, (g1 * c2 - b * g2) / det, 0.0)
+            d2 = np.where(usable, (a2 * g2 - b * g1) / det, 0.0)
+
+            new = chi2(I0 + d1, R + d2)
+            better = np.isfinite(new) & (new <= current)
+            improvement = np.where(better, current - new, 0.0)
+
+            I0 = np.where(better, I0 + d1, I0)
+            R = np.where(better, R + d2, R)
+            converged |= better & (improvement <= 1e-10 * np.maximum(current, 1e-300))
+            current = np.where(better, new, current)
+            lam = np.clip(np.where(better, lam * 0.3, lam * 10.0), 1e-12, 1e12)
+            # A step which cannot improve however much it is damped is at a minimum
+            converged |= lam >= 1e11
+            if np.all(converged):
+                break
+
+    ok = converged & np.isfinite(I0) & np.isfinite(R)
+    return I0, R, ok
+
+
+def bootstrap_exponential(fit, t, intensities, errors, samples, method, rng):
+    """
+    Replace the covariance errors of an exponential fit with bootstrap errors
+    (the standard deviation of the bootstrap distribution) and percentile
+    confidence intervals.
+
+    Monte Carlo: synthetic data = best fit + Gaussian noise with the intensity
+    errors. Residual resampling: synthetic data = best fit + the weighted
+    residuals of the fit, resampled with replacement.
+    """
+    if not fit["success"]:
+        return fit
+
+    t = np.asarray(t, dtype=float)
+    I = np.asarray(intensities, dtype=float)
+    errors = np.asarray(errors, dtype=float)
+    good = np.isfinite(t) & np.isfinite(I)
+    t, I, errors = t[good], I[good], errors[good]
+    n = len(t)
+
+    weighted = bool(np.all(np.isfinite(errors)) and np.all(errors > 0))
+    sigma = errors if weighted else np.ones(n)
+    model = fit["I0"] * np.exp(-fit["R"] * t)
+
+    if method == MONTE_CARLO and not weighted:
+        method = RESIDUAL
+    if method == RESIDUAL and n < 4:
+        if not weighted:
+            return fit
+        method = MONTE_CARLO
+
+    if method == MONTE_CARLO:
+        simulated = model + rng.standard_normal((samples, n)) * sigma
+        label = "bootstrap (Monte Carlo)"
+    else:
+        scaled = (I - model) / sigma
+        # Centre the residuals and correct for the two fitted parameters
+        scaled = (scaled - scaled.mean()) * np.sqrt(n / (n - 2))
+        picks = rng.integers(0, n, size=(samples, n))
+        simulated = model + scaled[picks] * sigma
+        label = "bootstrap (residual resampling)"
+
+    I0s, Rs, ok = fit_exponential_batch(t, simulated, 1 / sigma ** 2, fit["I0"], fit["R"])
+    I0s, Rs = I0s[ok], Rs[ok]
+    if len(Rs) < max(20, samples // 10):
+        # Too few synthetic fits worked, keep the covariance errors
+        return fit
+
+    R_ci = percentile_interval(Rs)
+    # T = 1/R is monotonic, so its interval follows from that of R. An interval
+    # of R which reaches zero means T has no upper bound
+    T_ci = (1 / R_ci[1] if R_ci[1] > 0 else np.nan,
+            1 / R_ci[0] if R_ci[0] > 0 else np.inf)
+    Ts = 1 / Rs[Rs > 0]
+
+    fit.update({
+        "I0_err": float(np.std(I0s, ddof=1)),
+        "R_err": float(np.std(Rs, ddof=1)),
+        "T_err": float(np.std(Ts, ddof=1)) if R_ci[0] > 0 and len(Ts) > 1 else np.nan,
+        "I0_ci": percentile_interval(I0s),
+        "R_ci": R_ci,
+        "T_ci": T_ci,
+        "error_method": label,
+        "bootstrap_used": int(len(Rs)),
+        "bootstrap_requested": int(samples),
+        "I0_samples": I0s,
+        "R_samples": Rs,
+    })
+    return fit
+
+
+def bootstrap_r2eff(r2, intensities, errors, t_relax, samples, rng):
+    """
+    Monte Carlo errors of R2,eff. Every plane is drawn from a Gaussian with its
+    intensity error. Within a draw, the same I0 is used for every CPMG
+    frequency, so the correlation which the shared reference brings is kept.
+    Draws where I/I0 <= 0 (no logarithm) are left out.
+    """
+    I = np.asarray(intensities, dtype=float)
+    errors = np.asarray(errors, dtype=float)
+    if not (np.all(np.isfinite(errors)) and np.all(errors > 0)) or len(r2["indexes"]) == 0:
+        return r2
+
+    draws = I[None, :] + rng.standard_normal((samples, len(I))) * errors[None, :]
+    I0s = draws[:, r2["reference"]].mean(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = draws[:, r2["indexes"]] / I0s[:, None]
+        r2s = np.where(ratio > 0, -np.log(ratio) / t_relax, np.nan)
+
+    valid = np.isfinite(r2s)
+    tail = (100.0 - CONFIDENCE) / 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r2["r2_err"] = np.nanstd(r2s, axis=0, ddof=1)
+        r2["r2_low"] = np.nanpercentile(r2s, tail, axis=0)
+        r2["r2_high"] = np.nanpercentile(r2s, 100.0 - tail, axis=0)
+        r2["I0_err"] = float(np.std(I0s, ddof=1))
+    r2["invalid_fraction"] = 1.0 - valid.mean(axis=0)
+    r2["error_method"] = "bootstrap (Monte Carlo)"
+    return r2
+
+
+def find_r2eff(values, intensities, errors, t_relax):
+    """
+    R2,eff = -(1/T_relax) ln(I_cpmg / I0) for each CPMG frequency. The first
+    plane is the reference (I0, no relaxation delay), along with any other plane
+    with the same value in the list, which are averaged.
+    """
+    values = np.asarray(values, dtype=float)
+    I = np.asarray(intensities, dtype=float)
+    errors = np.asarray(errors, dtype=float)
+
+    reference = [i for i in range(len(values)) if np.isclose(values[i], values[0])]
+    others = [i for i in range(len(values)) if i not in reference]
+
+    I0 = float(np.mean(I[reference]))
+    I0_err = float(np.mean(errors[reference]) / np.sqrt(len(reference)))
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = I[others] / I0
+        r2 = np.where(ratio > 0, -np.log(ratio) / t_relax, np.nan)
+        r2_err = (1 / t_relax) * np.sqrt(
+            (errors[others] / I[others]) ** 2 + (I0_err / I0) ** 2
+        )
+
+    return {
+        "reference": reference, "indexes": others, "nu": values[others],
+        "r2": r2, "r2_err": np.abs(r2_err), "I0": I0, "I0_err": I0_err,
+        "r2_low": np.full(len(others), np.nan),
+        "r2_high": np.full(len(others), np.nan),
+        "invalid_fraction": np.zeros(len(others)),
+        "error_method": "error propagation",
+    }
+
+
+class PseudoDimensionAnalysis:
+    """Errors, exponential fits or R2,eff values for each fitted peak."""
+
+    def __init__(self, mode, values, intensities, fit_errors, t_relax=None,
+                 plane_noise=None, bootstrap=None):
+        """
+        bootstrap is None (covariance / propagated errors) or a dictionary
+        {"samples": int, "method": one of BOOTSTRAP_METHODS, "seed": int or None}.
+        """
+        self.mode = mode
+        self.values = np.asarray(values, dtype=float)
+        self.intensities = np.asarray(intensities, dtype=float)
+        self.t_relax = t_relax
+        self.bootstrap = bootstrap
+        self.groups = find_duplicate_groups(self.values)
+
+        noise_usable = (
+            plane_noise is not None
+            and np.all(np.isfinite(plane_noise))
+            and np.all(np.asarray(plane_noise) > 0)
+        )
+
+        npk = self.intensities.shape[0]
+        self.errors = np.zeros_like(self.intensities)
+        self.error_source = []
+        for p in range(npk):
+            error = find_duplicate_error(self.intensities[p], self.groups)
+            if error is not None and error > 0:
+                self.errors[p, :] = error
+                self.error_source.append("duplicates")
+            elif noise_usable:
+                self.errors[p, :] = plane_noise
+                self.error_source.append("spectral noise")
+            else:
+                self.errors[p, :] = fit_errors[p]
+                self.error_source.append("fit residual")
+
+        rng = None
+        if bootstrap is not None:
+            rng = np.random.default_rng(bootstrap.get("seed"))
+
+        self.exp_fits, self.r2eff = [], []
+        for p in range(npk):
+            absolute = self.error_source[p] == "duplicates"
+            if mode == RELAXATION:
+                fit = fit_exponential(self.values, self.intensities[p], self.errors[p],
+                                      absolute=absolute)
+                if bootstrap is not None:
+                    method = bootstrap["method"]
+                    if method == AUTOMATIC:
+                        method = MONTE_CARLO if absolute else RESIDUAL
+                    fit = bootstrap_exponential(fit, self.values, self.intensities[p],
+                                                self.errors[p], bootstrap["samples"],
+                                                method, rng)
+                self.exp_fits.append(fit)
+            else:
+                r2 = find_r2eff(self.values, self.intensities[p], self.errors[p], t_relax)
+                if bootstrap is not None:
+                    r2 = bootstrap_r2eff(r2, self.intensities[p], self.errors[p], t_relax,
+                                         bootstrap["samples"], rng)
+                self.r2eff.append(r2)
+
+
+def value_axis_label(mode):
+    if mode == RELAXATION:
+        return "Relaxation delay (s)"
+    if mode == CPMG:
+        return r"$\nu_{CPMG}$ (Hz)"
+    return "Plane"
+
+
+def draw_peak_curves(analysis, p, ax_int, ax_r2=None, current=None, name="", pickable=False):
+    """
+    Plot the fitted intensities of one peak through the pseudo dimension (with
+    the exponential fit and rate for relaxation data), and R2,eff against the
+    CPMG frequency for dispersion data. Used both on screen and when saving.
+    """
+    values = analysis.values
+    I = analysis.intensities[p]
+    err = analysis.errors[p]
+    box = dict(boxstyle="round", fc="w", alpha=0.85)
+
+    if analysis.mode == RELAXATION:
+        container = ax_int.errorbar(
+            values, I, yerr=err, fmt="o", ms=4, color="tab:blue", capsize=2,
+            label="Fitted intensities",
+        )
+        if pickable:
+            container.lines[0].set_picker(5)
+            container.lines[0].plane_indexes = list(range(len(values)))
+
+        fit = analysis.exp_fits[p]
+        if fit["success"]:
+            tt = np.linspace(min(0.0, np.nanmin(values)), np.nanmax(values) * 1.05, 300)
+
+            # The spread of the bootstrap curves
+            if fit.get("R_samples") is not None and len(fit["R_samples"]) > 0:
+                use = slice(0, 2000)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    curves = fit["I0_samples"][use, None] * np.exp(
+                        -np.outer(fit["R_samples"][use], tt))
+                tail = (100.0 - CONFIDENCE) / 2
+                low, high = np.nanpercentile(curves, [tail, 100.0 - tail], axis=0)
+                ax_int.fill_between(tt, low, high, color="grey", alpha=0.25, lw=0,
+                                    label="{:g}% bootstrap band".format(CONFIDENCE))
+
+            ax_int.plot(
+                tt, fit["I0"] * np.exp(-fit["R"] * tt), "k-", lw=1,
+                label=r"$I_0 e^{-Rt}$, R = " + format_with_error(fit["R"], fit["R_err"]) + r" s$^{-1}$",
+            )
+            text = (
+                "R = " + format_with_error(fit["R"], fit["R_err"]) + r" s$^{-1}$" + "\n"
+                + "T = " + format_with_error(fit["T"], fit["T_err"]) + " s\n"
+                + r"$I_0$ = " + format_with_error(fit["I0"], fit["I0_err"])
+            )
+            if fit["error_method"] != "covariance":
+                text += "\nR {:g}% CI: [{}, {}]".format(
+                    CONFIDENCE, format_number(fit["R_ci"][0]), format_number(fit["R_ci"][1]))
+                text += "\nT {:g}% CI: [{}, {}]".format(
+                    CONFIDENCE, format_number(fit["T_ci"][0]), format_number(fit["T_ci"][1]))
+                text += "\n{}, {} samples".format(fit["error_method"], fit["bootstrap_used"])
+            else:
+                text += "\nErrors: covariance matrix"
+            if np.isfinite(fit["chi2_reduced"]):
+                text += "\n" + r"$\chi^2_{red}$ = " + format_number(fit["chi2_reduced"], 3)
+        else:
+            text = "The exponential fit failed"
+        ax_int.text(0.97, 0.97, text, transform=ax_int.transAxes, ha="right",
+                    va="top", fontsize=8, bbox=box)
+
+        if current is not None and 0 <= current < len(values):
+            ax_int.plot(values[current], I[current], "o", mfc="none", mec="red",
+                        ms=11, mew=1.5, label="Shown plane")
+        ax_int.legend(fontsize=7, loc="lower left")
+    else:
+        r2 = analysis.r2eff[p]
+        reference, others = r2["reference"], r2["indexes"]
+
+        c_ref = ax_int.errorbar(values[reference], I[reference], yerr=err[reference],
+                                fmt="s", ms=5, color="tab:orange", capsize=2,
+                                label=r"$I_0$ (reference)")
+        c_oth = ax_int.errorbar(values[others], I[others], yerr=err[others], fmt="o",
+                                ms=4, color="tab:blue", capsize=2, label=r"$I_{CPMG}$")
+        if pickable:
+            for container, indexes in [(c_ref, reference), (c_oth, others)]:
+                container.lines[0].set_picker(5)
+                container.lines[0].plane_indexes = list(indexes)
+        ax_int.text(0.97, 0.97, r"$I_0$ = " + format_with_error(r2["I0"], r2["I0_err"]),
+                    transform=ax_int.transAxes, ha="right", va="top", fontsize=8, bbox=box)
+        if current is not None and 0 <= current < len(values):
+            ax_int.plot(values[current], I[current], "o", mfc="none", mec="red",
+                        ms=11, mew=1.5)
+        ax_int.legend(fontsize=7, loc="lower right")
+
+        if ax_r2 is not None:
+            finite = np.isfinite(r2["r2"])
+            indexes = list(np.array(others)[finite]) if len(others) > 0 else []
+            container = ax_r2.errorbar(r2["nu"][finite], r2["r2"][finite],
+                                       yerr=r2["r2_err"][finite], fmt="o", ms=4,
+                                       color="tab:green", capsize=2)
+            if pickable:
+                container.lines[0].set_picker(5)
+                container.lines[0].plane_indexes = indexes
+            if current in indexes:
+                k = indexes.index(current)
+                ax_r2.plot(r2["nu"][finite][k], r2["r2"][finite][k], "o", mfc="none",
+                           mec="red", ms=11, mew=1.5)
+            mean = np.nanmean(r2["r2"]) if np.any(finite) else np.nan
+            ax_r2.text(0.97, 0.97,
+                       r"$T_{relax}$ = " + format_number(analysis.t_relax) + " s\n"
+                       + r"mean $R_{2,eff}$ = " + format_number(mean) + r" s$^{-1}$",
+                       transform=ax_r2.transAxes, ha="right", va="top", fontsize=8, bbox=box)
+            ax_r2.set_xlabel(r"$\nu_{CPMG}$ (Hz)")
+            ax_r2.set_ylabel(r"$R_{2,eff}$ (s$^{-1}$)")
+            ax_r2.set_title(r"$R_{2,eff}$ - " + str(name), fontsize=10)
+
+    ax_int.axhline(0, color="grey", lw=0.5)
+    ax_int.set_xlabel(value_axis_label(analysis.mode))
+    ax_int.set_ylabel("Intensity")
+    ax_int.set_title("Intensity - " + str(name), fontsize=10)
+
+
+def build_summary_table(result, analysis, hz_per_ppm, axis_labels, indexes):
+    """Headers and rows (as text) describing the fitted peaks given."""
+    ci = "{:g}%".format(CONFIDENCE)
+    low, high = "{:g}%".format((100 - CONFIDENCE) / 2), "{:g}%".format(100 - (100 - CONFIDENCE) / 2)
+    headers = [
+        "Peak",
+        find_axis_column_label(axis_labels[0], 1),
+        find_axis_column_label(axis_labels[1], 2),
+        "LW1 (ppm)", "LW2 (ppm)", "LW1 (Hz)", "LW2 (Hz)",
+    ]
+    if analysis.mode == RELAXATION:
+        headers += ["I0", "I0 error", "I0 " + low, "I0 " + high,
+                    "R (1/s)", "R error (1/s)", "R " + low + " (1/s)", "R " + high + " (1/s)",
+                    "T (s)", "T error (s)", "T " + low + " (s)", "T " + high + " (s)",
+                    "R error covariance (1/s)", "Reduced chi2", "Rate errors from",
+                    "Bootstrap samples used"]
+    else:
+        headers += ["I0", "I0 error", "Mean R2eff (1/s)", "Min R2eff (1/s)",
+                    "Max R2eff (1/s)", "R2eff errors from"]
+    headers += ["Intensity error", "Intensity error from"]
+
+    rows = []
+    for p in indexes:
+        lw1 = FWHM_FACTOR * result.sigma1[p]
+        lw2 = FWHM_FACTOR * result.sigma2[p]
+        hz1 = lw1 * hz_per_ppm[0] if hz_per_ppm[0] is not None else np.nan
+        hz2 = lw2 * hz_per_ppm[1] if hz_per_ppm[1] is not None else np.nan
+        row = [
+            str(result.names[p]),
+            format_number(result.shift1[p], 7),
+            format_number(result.shift2[p], 7),
+            format_number(lw1, 5), format_number(lw2, 5),
+            format_number(hz1, 5), format_number(hz2, 5),
+        ]
+        if analysis.mode == RELAXATION:
+            fit = analysis.exp_fits[p]
+            row += [
+                format_number(fit["I0"], 6), format_number(fit["I0_err"], 6),
+                format_number(fit["I0_ci"][0], 6), format_number(fit["I0_ci"][1], 6),
+                format_number(fit["R"], 6), format_number(fit["R_err"], 6),
+                format_number(fit["R_ci"][0], 6), format_number(fit["R_ci"][1], 6),
+                format_number(fit["T"], 6), format_number(fit["T_err"], 6),
+                format_number(fit["T_ci"][0], 6), format_number(fit["T_ci"][1], 6),
+                format_number(fit["R_err_cov"], 6), format_number(fit["chi2_reduced"], 6),
+                fit["error_method"], str(fit["bootstrap_used"]),
+            ]
+        else:
+            r2 = analysis.r2eff[p]
+            finite = r2["r2"][np.isfinite(r2["r2"])]
+            row += [
+                format_number(r2["I0"], 6), format_number(r2["I0_err"], 6),
+                format_number(np.mean(finite) if len(finite) else np.nan, 6),
+                format_number(np.min(finite) if len(finite) else np.nan, 6),
+                format_number(np.max(finite) if len(finite) else np.nan, 6),
+                r2.get("error_method", "error propagation"),
+            ]
+        row += [format_number(np.nanmean(analysis.errors[p]), 6), analysis.error_source[p]]
+        rows.append(row)
+
+    return headers, rows
+
+
+class RegionDragger:
+    """Drag out a rectangle on an axes and report [xmin, xmax, ymin, ymax]."""
+
+    def __init__(self, get_axes, canvas, on_done):
+        self.get_axes = get_axes
+        self.canvas = canvas
+        self.on_done = on_done
+        self.start = None
+        self.patch = None
+
+    def press(self, event):
+        axes = self.get_axes()
+        if event.inaxes is not axes or event.xdata is None:
+            return False
+        self.start = (event.xdata, event.ydata)
+        self.patch = patches.Rectangle(self.start, 0, 0, lw=1, edgecolor="red",
+                                       facecolor="none", ls="--")
+        axes.add_patch(self.patch)
+        self.canvas.draw_idle()
+        return True
+
+    def motion(self, event):
+        if self.start is None:
+            return False
+        if event.inaxes is self.get_axes() and event.xdata is not None:
+            self.patch.set_width(event.xdata - self.start[0])
+            self.patch.set_height(event.ydata - self.start[1])
+            self.canvas.draw_idle()
+        return True
+
+    def release(self, event):
+        if self.start is None:
+            return False
+        if event.inaxes is self.get_axes() and event.xdata is not None:
+            end = (event.xdata, event.ydata)
+        else:
+            end = (self.start[0] + self.patch.get_width(),
+                   self.start[1] + self.patch.get_height())
+        x0, y0 = self.start
+        self.start = None
+        try:
+            self.patch.remove()
+        except (ValueError, AttributeError, NotImplementedError):
+            pass
+        self.patch = None
+
+        xmin, xmax = sorted([x0, end[0]])
+        ymin, ymax = sorted([y0, end[1]])
+        if xmax > xmin and ymax > ymin:
+            self.on_done([xmin, xmax, ymin, ymax])
+        return True
+
+
+def message(parent, text, title="Pseudo-3D fit", style=wx.OK):
+    dlg = wx.MessageDialog(parent, text, title, style)
+    result = dlg.ShowModal()
+    dlg.Destroy()
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# The bore-style window for loading peaks and starting a fit
+# --------------------------------------------------------------------------- #
+
+# --------------------------------------------------------------------------- #
+# The bore-style window for loading peaks and starting a fit
+# --------------------------------------------------------------------------- #
+
+
+class Pseudo3DFitBore(wx.Frame):
+    """
+    Shows a plane (or the sum of the planes) of a pseudo-3D with the intensity
+    through the pseudo dimension at the clicked position. 2D peaks can be read
+    in or picked, selected, moved, snapped to their local maxima and fitted
+    globally through all planes.
+
+    The pseudo dimension is the Z dimension of the 3D window, so the data
+    orientation there should have the pseudo dimension as Z.
+    """
+
+    def __init__(self, title, parent):
+        self.main_frame = parent
+
+        displays = (wx.Display(i) for i in range(wx.Display.GetCount()))
+        sizes = [display.GetGeometry().GetSize() for display in displays]
+        self.display_index = max(wx.Display.GetFromWindow(parent), 0)
+        self.display_index_current = self.display_index
+        self.width = int(1.0 * sizes[self.display_index][0])
+        self.height = int(0.875 * sizes[self.display_index][1])
+        wx.Frame.__init__(self, parent=parent, title=title, size=(self.width, self.height))
+
+        self.panel_bore = wx.Panel(self, -1)
+        self.main_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.panel_bore.SetSizer(self.main_sizer)
+
+        self.fig_bore = Figure()
+        self.canvas_bore = FigCanvas(self.panel_bore, -1, self.fig_bore)
+        self.toolbar_bore = NavigationToolbar(self.canvas_bore)
+        self.main_sizer.Add(self.canvas_bore, 10, wx.EXPAND)
+        self.main_sizer.Add(self.toolbar_bore, 0, wx.EXPAND)
+
+        self.peaks = {"peak_name": [], "shift1": [], "shift2": []}
+        self.peaklist_file = ""
+        self.selected_region = None
+        self.selected_indexes = []
+        self.cross_position = None
+        self.x_val = 10.0
+        self.sum_cache = (None, None)
+        self.points = None
+        self.result_windows = []
+
+        # The peak mode which is on: None, "group" (select a group) or "move"
+        self.mode = None
+        self.move_start = None
+        self.move_initial = {}
+        self.release_key = None
+
+        self.make_controls()
+        self.make_shortcuts()
+
+        self.ax, self.ax_trace = self.fig_bore.subplots(
+            1, 2, gridspec_kw={"width_ratios": [3, 1.4]}
+        )
+        self.dragger = RegionDragger(lambda: self.ax, self.canvas_bore, self.on_region_selected)
+        self.canvas_bore.mpl_connect("button_press_event", self.on_press)
+        self.canvas_bore.mpl_connect("motion_notify_event", self.on_motion)
+        self.canvas_bore.mpl_connect("button_release_event", self.on_release)
+
+        self.draw_plane(reset_limits=True)
+        self.draw_trace()
+
+        self.Show()
+        self.Centre()
+        # Resize to ensure that the canvas gets the correct DPI of the current display
+        w, h = self.GetSize()
+        self.SetSize(w + 1, h)
+        self.SetSize(w, h)
+        # Bind method to check/resize the window when the frame is moved
+        self.Bind(wx.EVT_MOVE, self.OnMoveFrame)
+
+        # Bind method to resize the window when the frame is resized
+        self.Bind(wx.EVT_SIZE, self.OnSizeFrame)
+
+    # ---------------------------------------------------- frame handling ----
+
+    def OnMoveFrame(self, event):
+        # Get the new default display if the frame is moved
+        displays = (wx.Display(i) for i in range(wx.Display.GetCount()))
+        sizes = [display.GetGeometry().GetSize() for display in displays]
+        display_index = wx.Display.GetFromWindow(self)
+        if display_index != wx.NOT_FOUND and display_index != self.display_index_current:
+            self.display_index_current = display_index
+            self.width = int(1.0 * sizes[display_index][0])
+            self.height = int(0.875 * sizes[display_index][1])
+            self.SetSize((self.width, self.height))
+            self.canvas_bore.SetSize(
+                (
+                    int(self.width * 0.0104),
+                    int((self.height - self.bore_sizer.GetMinSize()[1] - 100) * 0.0104),
+                )
+            )
+            self.fig_bore.set_size_inches(
+                self.width * 0.0104,
+                (self.height - self.bore_sizer.GetMinSize()[1] - 100) * 0.0104,
+            )
+        # Resize to ensure that the canvas gets the correct DPI of the current display
+        w, h = self.GetSize()
+        self.SetSize(w + 1, h)
+        self.SetSize(w, h)
+        self.UpdateBoreFrame()
+
+        event.Skip()
+
+    def OnSizeFrame(self, event):
+        # Get the new frame size
+        self.width, self.height = self.GetSize()
+        self.SetSize((self.width, self.height))
+        self.canvas_bore.SetSize(
+            (
+                int(self.width * 0.0104),
+                int((self.height - self.bore_sizer.GetMinSize()[1] - 100) * 0.0104),
+            )
+        )
+        self.fig_bore.set_size_inches(
+            self.width * 0.0104,
+            (self.height - self.bore_sizer.GetMinSize()[1] - 100) * 0.0104,
+        )
+        self.UpdateBoreFrame()
+        event.Skip()
+
+    def UpdateBoreFrame(self):
+        self.canvas_bore.draw()
+        self.canvas_bore.Refresh()
+        self.canvas_bore.Update()
+        self.panel_bore.Refresh()
+        self.panel_bore.Update()
+
+    # ------------------------------------------------------------ controls --
+
+    def make_controls(self):
+        p = self.panel_bore
+        self.bore_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Display
+        box = wx.StaticBox(p, -1, "Display")
+        display = wx.StaticBoxSizer(box, wx.HORIZONTAL)
+        self.dimension_text = wx.StaticText(box, -1, "")
+        self.view_choice = wx.Choice(box, choices=[])
+        self.view_choice.Bind(wx.EVT_CHOICE, lambda e: self.draw_plane())
+        self.contour_slider = FloatSlider(box, id=-1, value=1, minval=0, maxval=3,
+                                          res=0.05, size=(200, 25))
+        self.contour_slider.Bind(wx.EVT_SLIDER, self.OnContour)
+        refresh = wx.Button(box, label="Refresh from 3D window")
+        refresh.Bind(wx.EVT_BUTTON, lambda e: self.refresh())
+        for item in [wx.StaticText(box, -1, "Show:"), self.view_choice,
+                     wx.StaticText(box, -1, "Contour start = max/x:"),
+                     self.contour_slider, refresh, self.dimension_text]:
+            display.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        # Peaks
+        box = wx.StaticBox(p, -1, "2D peaks (shortcuts: Cmd/Ctrl + key in brackets)")
+        peaks = wx.StaticBoxSizer(box, wx.VERTICAL)
+        row1 = wx.BoxSizer(wx.HORIZONTAL)
+        row2 = wx.BoxSizer(wx.HORIZONTAL)
+
+        load = wx.Button(box, label="Load 2D peaklist")
+        load.Bind(wx.EVT_BUTTON, self.OnLoadPeaklist)
+        self.peaklist_text = wx.StaticText(box, -1, "No peaks")
+        self.threshold_box = wx.TextCtrl(box, value="10.0", size=(50, -1))
+        pick = wx.Button(box, label="Pick peaks on shown plane")
+        pick.Bind(wx.EVT_BUTTON, self.OnPickPeaks)
+        for item in [load, self.peaklist_text, wx.StaticText(box, -1, "Threshold (%):"),
+                     self.threshold_box, pick]:
+            row1.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        self.group_toggle = wx.ToggleButton(box, label="Select Peak Group (g)")
+        self.group_toggle.Bind(
+            wx.EVT_TOGGLEBUTTON,
+            lambda e: self.set_mode("group" if self.group_toggle.GetValue() else None),
+        )
+        self.group_toggle.SetToolTip(
+            "Drag a box over the spectrum to select the peaks inside it. Hold shift "
+            "to add to the selection. A single peak can also be selected by "
+            "clicking it (shift-click adds or removes it)."
+        )
+        self.move_toggle = wx.ToggleButton(box, label="Move Peaks (m)")
+        self.move_toggle.Bind(
+            wx.EVT_TOGGLEBUTTON,
+            lambda e: self.set_mode("move" if self.move_toggle.GetValue() else None),
+        )
+        self.move_toggle.SetToolTip(
+            "Move the selected peaks. A single selected peak goes to where the "
+            "spectrum is clicked and follows a drag. Several selected peaks are "
+            "dragged together."
+        )
+        snap = wx.Button(box, label="Move to local max (k)")
+        snap.Bind(wx.EVT_BUTTON, self.OnSnapToMaximum)
+        snap.SetToolTip(
+            "Move each selected peak to its nearest local maximum on the plane "
+            "which is shown (the sum of all planes if that is shown)."
+        )
+        clear = wx.Button(box, label="Clear selection")
+        clear.Bind(wx.EVT_BUTTON, self.OnClearSelection)
+        self.selection_text = wx.StaticText(box, -1, "0 selected", size=(80, -1))
+        fit_selected = wx.Button(box, label="Fit selected peaks")
+        fit_selected.Bind(wx.EVT_BUTTON, lambda e: self.run_fit(selected_only=True))
+        fit_all = wx.Button(box, label="Fit all peaks")
+        fit_all.Bind(wx.EVT_BUTTON, lambda e: self.run_fit(selected_only=False))
+        for item in [self.group_toggle, self.move_toggle, snap, clear,
+                     self.selection_text, fit_selected, fit_all]:
+            row2.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        peaks.Add(row1, 0, wx.ALIGN_CENTER_HORIZONTAL)
+        peaks.Add(row2, 0, wx.ALIGN_CENTER_HORIZONTAL)
+
+        # Pseudo dimension
+        box = wx.StaticBox(p, -1, "Pseudo dimension (one value per plane, in the order of the data)")
+        pseudo = wx.StaticBoxSizer(box, wx.HORIZONTAL)
+        self.mode_choice = wx.Choice(box, choices=[RELAXATION, CPMG])
+        self.mode_choice.SetSelection(0)
+        self.mode_choice.Bind(wx.EVT_CHOICE, self.OnModeChoice)
+        self.values_label = wx.StaticText(box, -1, "Delays (s):")
+        self.values_box = wx.TextCtrl(box, value="", size=(380, -1))
+        self.values_box.SetToolTip(
+            "Relaxation: the delay of each plane (units s, ms or us may be added). "
+            "CPMG: the CPMG frequency (Hz) of each plane, the first plane being the "
+            "reference without the relaxation delay. Repeated values are used to "
+            "estimate the intensity errors."
+        )
+        self.values_box.Bind(wx.EVT_TEXT, self.OnValuesChanged)
+        load_values = wx.Button(box, label="Load list...")
+        load_values.Bind(wx.EVT_BUTTON, self.OnLoadValues)
+        self.t_relax_label = wx.StaticText(box, -1, "T relax (s):")
+        self.t_relax_box = wx.TextCtrl(box, value="0.04", size=(60, -1))
+        self.values_info = wx.StaticText(box, -1, "")
+
+
+        # Errors of the rates
+        box = wx.StaticBox(p, -1, "Errors of the relaxation rates / R2,eff")
+        errors = wx.StaticBoxSizer(box, wx.HORIZONTAL)
+        self.bootstrap_box = wx.CheckBox(box, -1, "Bootstrap errors")
+        self.bootstrap_box.SetValue(True)
+        self.bootstrap_box.SetToolTip(
+            "Estimate the errors of R, T and I0 (and R2,eff) by bootstrapping rather "
+            "than from the covariance matrix of the fit. The errors are the standard "
+            "deviations of the bootstrap distributions and {:g}% percentile confidence "
+            "intervals are given as well.".format(CONFIDENCE)
+        )
+        self.bootstrap_samples_box = wx.TextCtrl(box, value="1000", size=(60, -1))
+        self.bootstrap_method_choice = wx.Choice(box, choices=BOOTSTRAP_METHODS)
+        self.bootstrap_method_choice.SetSelection(0)
+        self.bootstrap_method_choice.SetToolTip(
+            "Automatic: Monte Carlo when the intensity errors come from repeated "
+            "planes, otherwise residual resampling.\n"
+            "Monte Carlo: best fit + Gaussian noise with the intensity errors.\n"
+            "Residual resampling: best fit + the residuals of the fit, resampled "
+            "with replacement.\nCPMG R2,eff always uses Monte Carlo."
+        )
+        self.bootstrap_seed_box = wx.TextCtrl(box, value="", size=(60, -1))
+        self.bootstrap_seed_box.SetToolTip(
+            "An integer makes the bootstrap reproducible. Leave blank for a random seed."
+        )
+        for item in [self.bootstrap_box, wx.StaticText(box, -1, "Samples:"),
+                     self.bootstrap_samples_box, wx.StaticText(box, -1, "Method:"),
+                     self.bootstrap_method_choice, wx.StaticText(box, -1, "Seed:"),
+                     self.bootstrap_seed_box]:
+            errors.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+
+
+
+        for item in [self.mode_choice, self.values_label, self.values_box, load_values,
+                     self.t_relax_label, self.t_relax_box, self.values_info]:
+            pseudo.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        for sizer in [display, peaks, pseudo, errors]:
+            self.bore_sizer.Add(sizer, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.ALL, 3)
+        self.main_sizer.Add(self.bore_sizer, 0, wx.ALIGN_CENTER_HORIZONTAL)
+
+        self.OnModeChoice(None)
+
+    def make_shortcuts(self):
+        """Cmd+key on a Mac, Ctrl+key elsewhere (wx.ACCEL_CTRL is Cmd on a Mac)."""
+        id_group, id_move, id_snap = wx.NewIdRef(), wx.NewIdRef(), wx.NewIdRef()
+        self.SetAcceleratorTable(wx.AcceleratorTable([
+            (wx.ACCEL_CTRL, ord("G"), id_group),
+            (wx.ACCEL_CTRL, ord("M"), id_move),
+            (wx.ACCEL_CTRL, ord("K"), id_snap),
+        ]))
+        self.Bind(wx.EVT_MENU, lambda e: self.toggle_mode("group"), id=id_group)
+        self.Bind(wx.EVT_MENU, lambda e: self.toggle_mode("move"), id=id_move)
+        self.Bind(wx.EVT_MENU, self.OnSnapToMaximum, id=id_snap)
+
+    # ------------------------------------------------------- peak modes ----
+
+    def toggle_mode(self, mode):
+        self.set_mode(None if self.mode == mode else mode)
+
+    def set_mode(self, mode):
+        """
+        Only one of selecting a group and moving peaks can be on at a time,
+        and neither works while pan or zoom is on, so those are turned off.
+        """
+        if mode == "move" and len(self.selected_indexes) == 0:
+            message(self, "There are no peaks selected. Please select a peak (click it) "
+                    "or a group of peaks (Select Peak Group) and try again.")
+            mode = None
+
+        self.mode = mode
+        self.move_start = None
+        self.group_toggle.SetValue(mode == "group")
+        self.move_toggle.SetValue(mode == "move")
+        if mode is not None:
+            turn_off_navigation(self.toolbar_bore)
+
+    def OnClearSelection(self, event):
+        self.selected_indexes = []
+        self.selected_region = None
+        if self.mode == "move":
+            self.set_mode(None)
+        self.draw_plane()
+
+    def OnSnapToMaximum(self, event):
+        if len(self.selected_indexes) == 0:
+            message(self, "There are no peaks selected. Please select a peak or a group "
+                    "of peaks and try again.")
+            return
+        plane = self.find_shown_plane()
+        x, y = self.find_axes()
+        for index in self.selected_indexes:
+            i = int(np.argmin(np.abs(x - self.peaks["shift1"][index])))
+            j = int(np.argmin(np.abs(y - self.peaks["shift2"][index])))
+            i, j = walk_to_local_maximum(plane, i, j)
+            self.peaks["shift1"][index] = float(x[i])
+            self.peaks["shift2"][index] = float(y[j])
+        if len(self.selected_indexes) == 1:
+            index = self.selected_indexes[0]
+            self.cross_position = (self.peaks["shift1"][index], self.peaks["shift2"][index])
+        self.draw_plane()
+        self.draw_trace()
+
+    def start_move(self, event):
+        if len(self.selected_indexes) == 0:
+            return
+        self.move_start = (event.xdata, event.ydata)
+        self.move_initial = {
+            i: (self.peaks["shift1"][i], self.peaks["shift2"][i])
+            for i in self.selected_indexes
+        }
+        if len(self.selected_indexes) == 1:
+            # A single peak goes to where the spectrum was clicked
+            self.move_initial[self.selected_indexes[0]] = self.move_start
+            self.update_moved_peaks(*self.move_start)
+
+    def update_moved_peaks(self, x, y):
+        dx, dy = x - self.move_start[0], y - self.move_start[1]
+        for i, (a, b) in self.move_initial.items():
+            self.peaks["shift1"][i] = a + dx
+            self.peaks["shift2"][i] = b + dy
+        if self.points is not None:
+            self.points.set_offsets(np.c_[self.peaks["shift1"], self.peaks["shift2"]])
+        self.canvas_bore.draw_idle()
+
+    def continue_move(self, event):
+        if self.move_start is None:
+            return False
+        if event.inaxes is self.ax and event.xdata is not None:
+            self.update_moved_peaks(event.xdata, event.ydata)
+        return True
+
+    def finish_move(self, event):
+        if self.move_start is None:
+            return False
+        self.continue_move(event)
+        self.move_start = None
+        if len(self.selected_indexes) == 1:
+            index = self.selected_indexes[0]
+            self.cross_position = (self.peaks["shift1"][index], self.peaks["shift2"][index])
+        self.draw_plane()
+        self.draw_trace()
+        return True
+
+    # -------------------------------------------------------------- data ----
+
+    def find_data(self):
+        return self.main_frame.nmrdata.data
+
+    def find_axes(self):
+        data = self.find_data()
+        x = np.asarray(getattr(self.main_frame, "new_x_ppms", self.main_frame.ppms_0), float)
+        y = np.asarray(getattr(self.main_frame, "new_y_ppms", self.main_frame.ppms_1), float)
+        if len(x) != data.shape[1] or len(y) != data.shape[2]:
+            x = np.asarray(self.main_frame.ppms_0, float)
+            y = np.asarray(self.main_frame.ppms_1, float)
+        return x, y
+
+    def find_axis_labels(self):
+        try:
+            return [self.main_frame.ax.get_xlabel(), self.main_frame.ax.get_ylabel()]
+        except (AttributeError, RuntimeError):
+            return ["", ""]
+
+    def find_plane_count(self):
+        return self.find_data().shape[0]
+
+    def find_shown_plane(self):
+        """The 2D data which is drawn: the sum of all planes or one plane."""
+        data = self.find_data()
+        selection = self.view_choice.GetSelection()
+        if selection <= 0:
+            key = (id(data), data.shape)
+            if self.sum_cache[0] != key:
+                self.sum_cache = (key, np.real(data).sum(axis=0))
+            return self.sum_cache[1]
+        return np.real(data[selection - 1])
+
+    def find_mode(self):
+        return self.mode_choice.GetStringSelection()
+
+    def read_values(self, quiet=True):
+        nz = self.find_plane_count()
+        try:
+            values = parse_value_list(self.values_box.GetValue())
+        except ValueError as error:
+            if not quiet:
+                message(self, "The list of values could not be read: {}.".format(error))
+            return None
+        if len(values) != nz:
+            if not quiet:
+                message(self, "{} values have been given but the data has {} planes. "
+                        "Please give one value per plane, in the order of the data."
+                        .format(len(values), nz))
+            return None
+        return values
+
+    def read_t_relax(self):
+        try:
+            t = float(self.t_relax_box.GetValue())
+            if t > 0:
+                return t
+        except ValueError:
+            pass
+        message(self, "The relaxation time T relax must be a number greater than zero (in s).")
+        return None
+
+    def read_bootstrap(self):
+        """(True, settings or None when it is off), or (False, None) if a box is wrong."""
+        if not self.bootstrap_box.GetValue():
+            return True, None
+        try:
+            samples = int(float(self.bootstrap_samples_box.GetValue()))
+            if samples < 100:
+                raise ValueError
+        except ValueError:
+            message(self, "The number of bootstrap samples must be a whole number of at "
+                    "least 100 (1000 or more is recommended for {:g}% intervals)."
+                    .format(CONFIDENCE))
+            return False, None
+        seed_text = self.bootstrap_seed_box.GetValue().strip()
+        try:
+            seed = int(seed_text) if seed_text != "" else None
+        except ValueError:
+            message(self, "The bootstrap seed must be a whole number, or left blank.")
+            return False, None
+        return True, {"samples": samples,
+                      "method": self.bootstrap_method_choice.GetStringSelection(),
+                      "seed": seed}
+
+    def find_hz_per_ppm(self):
+        out = []
+        for name, flag in [("uc0", "ppm_axis_0"), ("uc1", "ppm_axis_1")]:
+            uc = getattr(self.main_frame, name, None)
+            if uc is None or getattr(self.main_frame, flag, True) == False:
+                out.append(None)
+                continue
+            try:
+                ppm = uc.ppm(1) - uc.ppm(0)
+                hz = uc.hz(1) - uc.hz(0)
+                out.append(abs(hz / ppm) if ppm != 0 else None)
+            except Exception:
+                out.append(None)
+        return out
+
+    # ----------------------------------------------------------- drawing ----
+
+    def refresh(self):
+        self.sum_cache = (None, None)
+        self.draw_plane(reset_limits=True)
+        self.draw_trace()
+
+    def update_view_choice(self):
+        nz = self.find_plane_count()
+        if self.view_choice.GetCount() != nz + 1:
+            self.view_choice.SetItems(["Sum of all planes"] +
+                                      ["Plane {}".format(i + 1) for i in range(nz)])
+            self.view_choice.SetSelection(1)
+        try:
+            z_name = self.main_frame.z_label.GetLabel()
+        except (AttributeError, RuntimeError):
+            z_name = "Z"
+        self.dimension_text.SetLabel("Pseudo dimension: {} ({} planes)".format(z_name, nz))
+        self.OnValuesChanged(None)
+
+    def draw_plane(self, reset_limits=False):
+        self.update_view_choice()
+        x, y = self.find_axes()
+        if not reset_limits:
+            xlim, ylim = self.ax.get_xlim(), self.ax.get_ylim()
+        self.ax.clear()
+
+        plane = self.find_shown_plane()
+        start = np.max(np.abs(plane)) / self.x_val
+        levels = start * 1.2 ** np.arange(20)
+        X, Y = np.meshgrid(y, x)
+        linewidth = getattr(self.main_frame, "contour_linewidth", 0.5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.ax.contour(Y, X, plane, levels, colors=getattr(self.main_frame, "cmap", "#e41a1c"),
+                            linewidths=linewidth)
+            self.ax.contour(Y, X, plane, -levels[::-1],
+                            colors=getattr(self.main_frame, "cmap_neg", "#377eb8"),
+                            linewidths=linewidth)
+
+        self.points = None
+        if len(self.peaks["peak_name"]) > 0:
+            colours = ["darkviolet" if i in self.selected_indexes else "k"
+                       for i in range(len(self.peaks["peak_name"]))]
+            self.points = self.ax.scatter(self.peaks["shift1"], self.peaks["shift2"],
+                                          s=8, c=colours, zorder=3, picker=5)
+        self.annotation = self.ax.annotate("", xy=(0, 0), xytext=(15, 15),
+                                           textcoords="offset points",
+                                           bbox=dict(boxstyle="round", fc="w"),
+                                           arrowprops=dict(arrowstyle="->"))
+        self.annotation.set_visible(False)
+
+        if self.selected_region is not None:
+            xmin, xmax, ymin, ymax = self.selected_region
+            self.ax.add_patch(patches.Rectangle((xmin, ymin), xmax - xmin, ymax - ymin,
+                                                lw=1, edgecolor="darkviolet",
+                                                facecolor="none", ls="--"))
+        if self.cross_position is not None:
+            self.ax.plot(*self.cross_position, marker="X", color="k", zorder=4)
+
+        labels = self.find_axis_labels()
+        self.ax.set_xlabel(labels[0])
+        self.ax.set_ylabel(labels[1])
+
+        if reset_limits:
+            try:
+                self.ax.set_xlim(*self.main_frame.x_limits(x))
+                self.ax.set_ylim(*self.main_frame.y_limits(y))
+            except (AttributeError, TypeError):
+                self.ax.set_xlim(max(x), min(x))
+                self.ax.set_ylim(max(y), min(y))
+        else:
+            self.ax.set_xlim(xlim)
+            self.ax.set_ylim(ylim)
+
+        title = self.view_choice.GetStringSelection()
+        if self.peaklist_file:
+            title += " - " + os.path.basename(self.peaklist_file)
+        self.ax.set_title(title, fontsize=10)
+
+        self.selection_text.SetLabel("{} selected".format(len(self.selected_indexes)))
+        self.canvas_bore.draw_idle()
+
+    def draw_trace(self):
+        self.ax_trace.clear()
+        if self.cross_position is None:
+            self.ax_trace.text(0.5, 0.5, "Click the spectrum to see\nthe intensity through\n"
+                               "the pseudo dimension", ha="center", va="center",
+                               transform=self.ax_trace.transAxes)
+            self.canvas_bore.draw_idle()
+            return
+
+        data = self.find_data()
+        x, y = self.find_axes()
+        i = int(np.argmin(np.abs(x - self.cross_position[0])))
+        j = int(np.argmin(np.abs(y - self.cross_position[1])))
+        trace = np.real(data[:, i, j])
+
+        values = self.read_values(quiet=True)
+        if values is None:
+            values, label = np.arange(1, len(trace) + 1), "Plane"
+        else:
+            label = value_axis_label(self.find_mode())
+
+        self.ax_trace.plot(values, trace, "o-", ms=3, lw=0.8, color="tab:red")
+        shown = self.view_choice.GetSelection() - 1
+        if 0 <= shown < len(trace):
+            self.ax_trace.plot(values[shown], trace[shown], "o", mfc="none", mec="k", ms=9)
+        self.ax_trace.axhline(0, color="grey", lw=0.5)
+        self.ax_trace.set_xlabel(label)
+        self.ax_trace.set_ylabel("Intensity")
+        self.ax_trace.set_title("At ({:.3f}, {:.3f})".format(x[i], y[j]), fontsize=10)
+        self.canvas_bore.draw_idle()
+
+    # ------------------------------------------------------------ events ----
+
+    def OnContour(self, event):
+        self.x_val = 10 ** float(self.contour_slider.GetValue())
+        self.draw_plane()
+
+    def OnModeChoice(self, event):
+        cpmg = self.find_mode() == CPMG
+        self.values_label.SetLabel("CPMG frequencies (Hz):" if cpmg else "Delays (s):")
+        self.t_relax_label.Enable(cpmg)
+        self.t_relax_box.Enable(cpmg)
+        self.panel_bore.Layout()
+        if event is not None:
+            self.draw_trace()
+
+    def OnValuesChanged(self, event):
+        nz = self.find_plane_count()
+        try:
+            values = parse_value_list(self.values_box.GetValue())
+            count = len(values)
+            repeats = len(find_duplicate_groups(values)) if count == nz else 0
+            text = "{} of {} values".format(count, nz)
+            if count == nz:
+                text += ", {} repeated value{}".format(repeats, "" if repeats == 1 else "s")
+            colour = wx.Colour(0, 120, 0) if count == nz else wx.Colour(180, 0, 0)
+        except ValueError:
+            text, colour = "The list cannot be read", wx.Colour(180, 0, 0)
+        self.values_info.SetLabel(text)
+        self.values_info.SetForegroundColour(colour)
+        self.panel_bore.Layout()
+        if event is not None and hasattr(self, "ax_trace"):
+            self.draw_trace()
+
+    def OnLoadValues(self, event):
+        dlg = wx.FileDialog(self, "Select the list of delays / CPMG frequencies",
+                            style=wx.FD_OPEN)
+        dlg.SetDirectory(os.getcwd())
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        path = dlg.GetPath()
+        dlg.Destroy()
+        try:
+            with open(path) as file:
+                values = parse_value_list(file.read())
+        except (OSError, ValueError) as error:
+            message(self, "The list could not be read ({}).".format(error))
+            return
+        self.values_box.SetValue(", ".join("{:g}".format(v) for v in values))
+
+    def find_clicked_peak(self, event):
+        """The peak under the cursor (the closest on screen), or None."""
+        if self.points is None:
+            return None
+        contains, details = self.points.contains(event)
+        if not contains:
+            return None
+
+        def distance(i):
+            px, py = self.ax.transData.transform((self.peaks["shift1"][i], self.peaks["shift2"][i]))
+            return np.hypot(px - event.x, py - event.y)
+
+        return int(min(details["ind"], key=distance))
+
+    def on_press(self, event):
+        if navigation_active(self.toolbar_bore) or event.inaxes is not self.ax:
+            return
+        if event.xdata is None:
+            return
+        if self.mode == "group":
+            self.dragger.press(event)
+            return
+        if self.mode == "move":
+            self.start_move(event)
+            return
+
+        # Show the trace at the clicked position and select a clicked peak
+        self.cross_position = (event.xdata, event.ydata)
+        index = self.find_clicked_peak(event)
+        if index is not None:
+            self.cross_position = (self.peaks["shift1"][index], self.peaks["shift2"][index])
+            if event.key is not None and "shift" in str(event.key).lower():
+                if index in self.selected_indexes:
+                    self.selected_indexes.remove(index)
+                else:
+                    self.selected_indexes.append(index)
+            else:
+                self.selected_indexes = [index]
+                self.selected_region = None
+        self.draw_plane()
+        self.draw_trace()
+
+    def on_motion(self, event):
+        if self.dragger.motion(event):
+            return
+        if self.continue_move(event):
+            return
+        if self.points is None or event.inaxes is not self.ax:
+            return
+        index = self.find_clicked_peak(event)
+        if index is not None:
+            self.annotation.xy = (self.peaks["shift1"][index], self.peaks["shift2"][index])
+            self.annotation.set_text(self.peaks["peak_name"][index])
+            self.annotation.set_visible(True)
+            self.canvas_bore.draw_idle()
+        elif self.annotation.get_visible():
+            self.annotation.set_visible(False)
+            self.canvas_bore.draw_idle()
+
+    def on_release(self, event):
+        self.release_key = event.key
+        if self.dragger.release(event):
+            return
+        self.finish_move(event)
+
+    def on_region_selected(self, region):
+        xmin, xmax, ymin, ymax = region
+        inside = [
+            i for i in range(len(self.peaks["peak_name"]))
+            if xmin < self.peaks["shift1"][i] < xmax and ymin < self.peaks["shift2"][i] < ymax
+        ]
+        adding = self.release_key is not None and "shift" in str(self.release_key).lower()
+        if adding:
+            self.selected_indexes = sorted(set(self.selected_indexes) | set(inside))
+            if self.selected_region is not None:
+                old = self.selected_region
+                region = [min(old[0], xmin), max(old[1], xmax),
+                          min(old[2], ymin), max(old[3], ymax)]
+        else:
+            self.selected_indexes = inside
+        self.selected_region = region
+        self.draw_plane()
+
+    # ------------------------------------------------------------- peaks ----
+
+    def set_peaks(self, names, shift1, shift2, source):
+        x, y = self.find_axes()
+
+        def fraction_inside(values, axis):
+            values = np.asarray(values, float)
+            return np.mean((values > np.min(axis)) & (values < np.max(axis))) if len(values) else 0
+
+        straight = fraction_inside(shift1, x) + fraction_inside(shift2, y)
+        swapped = fraction_inside(shift2, x) + fraction_inside(shift1, y)
+        if swapped > straight:
+            shift1, shift2 = shift2, shift1
+        if max(straight, swapped) == 0:
+            message(self, "None of the peaks lie within the spectrum. They have been "
+                    "loaded anyway, please check the peaklist and data orientation.")
+
+        self.peaks = {"peak_name": list(names), "shift1": [float(v) for v in shift1],
+                      "shift2": [float(v) for v in shift2]}
+        self.peaklist_file = source
+        self.selected_region = None
+        self.selected_indexes = []
+        self.set_mode(None)
+        self.peaklist_text.SetLabel("{} peaks ({})".format(len(names), os.path.basename(source)))
+        self.panel_bore.Layout()
+        self.draw_plane()
+
+    def OnLoadPeaklist(self, event):
+        dlg = wx.FileDialog(self, "Select the 2D peaklist", style=wx.FD_OPEN)
+        dlg.SetDirectory(os.getcwd())
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        path = dlg.GetPath()
+        dlg.Destroy()
+
+        names, shift1, shift2 = [], [], []
+        try:
+            with open(path) as file:
+                for line in file:
+                    parts = line.split()
+                    if len(parts) < 3:
+                        continue
+                    try:
+                        a, b = float(parts[1]), float(parts[2])
+                    except ValueError:
+                        continue  # the header
+                    names.append(parts[0])
+                    shift1.append(a)
+                    shift2.append(b)
+        except OSError as error:
+            message(self, "The peaklist could not be read ({}).".format(error))
+            return
+        if len(names) == 0:
+            message(self, "No peaks could be read from {}.".format(path))
+            return
+        self.set_peaks(names, shift1, shift2, path)
+
+    def OnPickPeaks(self, event):
+        if len(self.peaks["peak_name"]) > 0:
+            if message(self, "Replace the current peaks with newly picked peaks?",
+                       style=wx.YES_NO) != wx.ID_YES:
+                return
+        plane = self.find_shown_plane()
+        try:
+            pthres, nthres = find_pick_thresholds(plane, float(self.threshold_box.GetValue()),
+                                                  "Positive Peaks")
+        except ValueError:
+            message(self, "The threshold must be a number between 0 and 100.")
+            return
+        picked = pick_peaks(plane, pthres, nthres, "thres", msep=[1, 1])
+        if picked is None or len(picked) == 0:
+            message(self, "No peaks were found, try a lower threshold.")
+            return
+        x, y = self.find_axes()
+        shift1 = [x[int(round(v))] for v in picked["Y_AXIS"]]
+        shift2 = [y[int(round(v))] for v in picked["X_AXIS"]]
+        names = [str(i + 1) for i in range(len(shift1))]
+        self.set_peaks(names, shift1, shift2, "picked on " + self.view_choice.GetStringSelection())
+
+    def apply_fitted_positions(self, result):
+        updated = 0
+        for n, index in enumerate(result.peak_indexes):
+            if not (np.isfinite(result.shift1[n]) and np.isfinite(result.shift2[n])):
+                continue
+            if index < len(self.peaks["peak_name"]) and self.peaks["peak_name"][index] == result.names[n]:
+                self.peaks["shift1"][index] = float(result.shift1[n])
+                self.peaks["shift2"][index] = float(result.shift2[n])
+                updated += 1
+        self.draw_plane()
+        return updated
+
+    # --------------------------------------------------------------- fit ----
+
+    def run_fit(self, selected_only):
+        if len(self.peaks["peak_name"]) == 0:
+            message(self, "Please load or pick some 2D peaks first.")
+            return
+        if selected_only:
+            if len(self.selected_indexes) == 0:
+                message(self, "Please select peaks first, either with Select Peak Group "
+                        "(Cmd/Ctrl+G) or by clicking a peak.")
+                return
+            indexes = sorted(self.selected_indexes)
+            region = self.selected_region
+        else:
+            indexes = list(range(len(self.peaks["peak_name"])))
+            region = None
+
+        mode = self.find_mode()
+        values = self.read_values(quiet=False)
+        if values is None:
+            return
+        t_relax = None
+        if mode == CPMG:
+            t_relax = self.read_t_relax()
+            if t_relax is None:
+                return
+
+        ok, bootstrap = self.read_bootstrap()
+        if not ok:
+            return
+
+        peaks = [{"name": self.peaks["peak_name"][i], "shift1": self.peaks["shift1"][i],
+                  "shift2": self.peaks["shift2"][i], "index": i} for i in indexes]
+        x, y = self.find_axes()
+        fitter = GlobalPseudo3DFit(self.find_data(), x, y, peaks, region)
+
+        dialog = wx.ProgressDialog("Fitting peaks", "Preparing the fit...", maximum=100,
+                                   parent=self,
+                                   style=wx.PD_APP_MODAL | wx.PD_CAN_ABORT | wx.PD_ELAPSED_TIME)
+
+        def progress(done, total, text):
+            keep_going, skip = dialog.Update(int(99 * done / max(total, 1)), text)
+            return keep_going
+
+        try:
+            result = fitter.run(progress)
+        except FitCancelled:
+            return
+        except Exception as error:
+            message(self, "The fit failed ({}). Please check that the peaks sit close "
+                    "to their maxima and try again.".format(error))
+            return
+        finally:
+            dialog.Destroy()
+
+        if len(result.failed) > 0:
+            names = ", ".join(", ".join(group) for group, error in result.failed)
+            message(self, "The fit failed for the following peaks, which are left out: "
+                    + names)
+
+        # analysis = PseudoDimensionAnalysis(mode, values, result.intensities,
+        #                                    result.fit_errors, t_relax, result.plane_noise)
+
+        with wx.BusyCursor():
+            analysis = PseudoDimensionAnalysis(mode, values, result.intensities,
+                                               result.fit_errors, t_relax,
+                                               result.plane_noise, bootstrap)
+
+        window = Pseudo3DFitWindow(
+            self, result, analysis, self.find_hz_per_ppm(), self.find_axis_labels(),
+            (getattr(self.main_frame, "ppm_axis_0", True), getattr(self.main_frame, "ppm_axis_1", True)),
+        )
+        self.result_windows.append(window)
+
+
+# --------------------------------------------------------------------------- #
+# Result window
+# --------------------------------------------------------------------------- #
+
+
+class Pseudo3DFitWindow(wx.Frame):
+    """
+    The result of a global pseudo-3D fit: the data and fit for each plane,
+    intensities through the pseudo dimension (and R2,eff for CPMG), a table of
+    the fitted values, and saving of everything to a folder called fits.
+    """
+
+    # Fractions of the width taken by the contour plot and the curves
+    MAP_FRACTION = 0.6
+    CURVES_FRACTION = 0.4
+
+    def __init__(self, parent, result, analysis, hz_per_ppm, axis_labels, ppm_axes):
+        displays = (wx.Display(i) for i in range(wx.Display.GetCount()))
+        sizes = [display.GetGeometry().GetSize() for display in displays]
+        self.display_index = max(wx.Display.GetFromWindow(parent), 0)
+        self.display_index_current = self.display_index
+        self.width = int(1.0 * sizes[self.display_index][0])
+        self.height = int(0.875 * sizes[self.display_index][1])
+        wx.Frame.__init__(self, parent=parent, title="Pseudo-3D fit result",
+                          size=(self.width, self.height))
+
+        self.bore = parent
+        self.result = result
+        self.analysis = analysis
+        self.hz_per_ppm = hz_per_ppm
+        self.axis_labels = axis_labels
+        self.ppm_axes = ppm_axes
+        self.nz = result.intensities.shape[1]
+        self.npk = len(result.names)
+        self.plane = 0
+        self.selected_peak = 0
+        self.save_region = None
+        self.x_val = 10.0
+        self.map_drawn = False
+        self.Xg, self.Yg = np.meshgrid(result.y_values, result.x_values)
+        self.contour_max = np.max(np.abs(result.data)) if result.data.size else 1.0
+
+        self.panel_fit = wx.Panel(self, -1)
+        self.main_fit_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.panel_fit.SetSizer(self.main_fit_sizer)
+
+        plots = wx.BoxSizer(wx.HORIZONTAL)
+        left, right = wx.BoxSizer(wx.VERTICAL), wx.BoxSizer(wx.VERTICAL)
+        self.fig_map = Figure()
+        self.canvas_map = FigCanvas(self.panel_fit, -1, self.fig_map)
+        self.toolbar_map = NavigationToolbar(self.canvas_map)
+        left.Add(self.canvas_map, 1, wx.EXPAND)
+        left.Add(self.toolbar_map, 0, wx.EXPAND)
+        # Constrained layout keeps the labels readable whatever the window size
+        self.fig_curves = Figure(layout="constrained")
+        self.canvas_curves = FigCanvas(self.panel_fit, -1, self.fig_curves)
+        self.toolbar_curves = NavigationToolbar(self.canvas_curves)
+        right.Add(self.canvas_curves, 1, wx.EXPAND)
+        right.Add(self.toolbar_curves, 0, wx.EXPAND)
+        plots.Add(left, 3, wx.EXPAND)
+        plots.Add(right, 2, wx.EXPAND)
+        self.main_fit_sizer.Add(plots, 1, wx.EXPAND)
+
+        # The controls and the table, which always keep their full height
+        self.fit_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.fit_sizer.Add(self.make_controls(), 0, wx.ALIGN_CENTER_HORIZONTAL | wx.ALL, 2)
+        self.grid = gridlib.Grid(self.panel_fit)
+        self.grid.Bind(gridlib.EVT_GRID_SELECT_CELL, self.OnGridSelect)
+        self.fit_sizer.Add(self.grid, 1, wx.EXPAND | wx.ALL, 4)
+        self.main_fit_sizer.Add(self.fit_sizer, 0, wx.EXPAND)
+
+        self.ax_map = self.fig_map.add_subplot(111)
+        self.dragger = RegionDragger(lambda: self.ax_map, self.canvas_map, self.on_region_selected)
+        self.canvas_map.mpl_connect("button_press_event", self.on_map_press)
+        self.canvas_map.mpl_connect("motion_notify_event", self.on_map_motion)
+        self.canvas_map.mpl_connect("button_release_event", self.on_map_release)
+        self.canvas_map.mpl_connect("key_press_event", self.on_key)
+        self.canvas_curves.mpl_connect("pick_event", self.on_curve_pick)
+        self.canvas_curves.mpl_connect("key_press_event", self.on_key)
+
+        self.fill_grid()
+        self.panel_fit.Layout()
+        self.set_plane(0)
+
+        self.Show()
+        self.Centre()
+        # Resize to ensure that the canvas gets the correct DPI of the current display
+        w, h = self.GetSize()
+        self.SetSize(w + 1, h)
+        self.SetSize(w, h)
+        # Bind method to check/resize the window when the frame is moved
+        self.Bind(wx.EVT_MOVE, self.OnMoveFrame)
+
+        # Bind method to resize the window when the frame is resized
+        self.Bind(wx.EVT_SIZE, self.OnSizeFrame)
+
+    # ---------------------------------------------------- frame handling ----
+
+    def OnMoveFrame(self, event):
+        # Get the new default display if the frame is moved
+        displays = (wx.Display(i) for i in range(wx.Display.GetCount()))
+        sizes = [display.GetGeometry().GetSize() for display in displays]
+        display_index = wx.Display.GetFromWindow(self)
+        if display_index != wx.NOT_FOUND and display_index != self.display_index_current:
+            self.display_index_current = display_index
+            self.width = int(1.0 * sizes[display_index][0])
+            self.height = int(0.875 * sizes[display_index][1])
+            self.SetSize((self.width, self.height))
+            self.canvas_map.SetSize(
+                (
+                    int(self.width * self.MAP_FRACTION * 0.0104),
+                    int((self.height - self.fit_sizer.GetMinSize()[1] - 100) * 0.0104),
+                )
+            )
+            self.fig_map.set_size_inches(
+                self.width * self.MAP_FRACTION * 0.0104,
+                (self.height - self.fit_sizer.GetMinSize()[1] - 100) * 0.0104,
+            )
+            self.canvas_curves.SetSize(
+                (
+                    int(self.width * self.CURVES_FRACTION * 0.0104),
+                    int((self.height - self.fit_sizer.GetMinSize()[1] - 100) * 0.0104),
+                )
+            )
+            self.fig_curves.set_size_inches(
+                self.width * self.CURVES_FRACTION * 0.0104,
+                (self.height - self.fit_sizer.GetMinSize()[1] - 100) * 0.0104,
+            )
+        # Resize to ensure that the canvas gets the correct DPI of the current display
+        w, h = self.GetSize()
+        self.SetSize(w + 1, h)
+        self.SetSize(w, h)
+        self.UpdateFitFrame()
+
+        event.Skip()
+
+    def OnSizeFrame(self, event):
+        # Get the new frame size
+        self.width, self.height = self.GetSize()
+        self.SetSize((self.width, self.height))
+        self.canvas_map.SetSize(
+            (
+                int(self.width * self.MAP_FRACTION * 0.0104),
+                int((self.height - self.fit_sizer.GetMinSize()[1] - 100) * 0.0104),
+            )
+        )
+        self.fig_map.set_size_inches(
+            self.width * self.MAP_FRACTION * 0.0104,
+            (self.height - self.fit_sizer.GetMinSize()[1] - 100) * 0.0104,
+        )
+        self.canvas_curves.SetSize(
+            (
+                int(self.width * self.CURVES_FRACTION * 0.0104),
+                int((self.height - self.fit_sizer.GetMinSize()[1] - 100) * 0.0104),
+            )
+        )
+        self.fig_curves.set_size_inches(
+            self.width * self.CURVES_FRACTION * 0.0104,
+            (self.height - self.fit_sizer.GetMinSize()[1] - 100) * 0.0104,
+        )
+        self.UpdateFitFrame()
+        event.Skip()
+
+    def UpdateFitFrame(self):
+        self.canvas_map.draw()
+        self.canvas_map.Refresh()
+        self.canvas_map.Update()
+        self.canvas_curves.draw()
+        self.canvas_curves.Refresh()
+        self.canvas_curves.Update()
+        self.panel_fit.Refresh()
+        self.panel_fit.Update()
+
+    # ------------------------------------------------------------ controls --
+
+    def make_controls(self):
+        p = self.panel_fit
+        controls = wx.BoxSizer(wx.VERTICAL)
+        row1, row2 = wx.BoxSizer(wx.HORIZONTAL), wx.BoxSizer(wx.HORIZONTAL)
+
+        previous = wx.Button(p, label="\u25c0 Previous")
+        previous.Bind(wx.EVT_BUTTON, lambda e: self.set_plane(self.plane - 1))
+        self.plane_slider = wx.Slider(p, value=0, minValue=0, maxValue=max(self.nz - 1, 1),
+                                      size=(220, -1))
+        self.plane_slider.Bind(wx.EVT_SLIDER, lambda e: self.set_plane(self.plane_slider.GetValue()))
+        following = wx.Button(p, label="Next \u25b6")
+        following.Bind(wx.EVT_BUTTON, lambda e: self.set_plane(self.plane + 1))
+        self.plane_text = wx.StaticText(p, -1, "", size=(280, -1))
+        self.contour_slider = FloatSlider(p, id=-1, value=1, minval=0, maxval=3, res=0.05,
+                                          size=(150, 25))
+        self.contour_slider.Bind(wx.EVT_SLIDER, self.OnContour)
+        for item in [previous, self.plane_slider, following, self.plane_text,
+                     wx.StaticText(p, -1, "Contours x:"), self.contour_slider]:
+            row1.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        self.peak_choice = wx.Choice(p, choices=[str(name) for name in self.result.names])
+        self.peak_choice.SetSelection(0)
+        self.peak_choice.Bind(wx.EVT_CHOICE,
+                              lambda e: self.select_peak(self.peak_choice.GetSelection()))
+        self.region_toggle = wx.ToggleButton(p, label="Select region to save")
+        self.region_toggle.Bind(wx.EVT_TOGGLEBUTTON, self.OnRegionToggle)
+        clear = wx.Button(p, label="Clear region")
+        clear.Bind(wx.EVT_BUTTON, lambda e: self.on_region_selected(None))
+        update = wx.Button(p, label="Use fitted positions in peaklist")
+        update.Bind(wx.EVT_BUTTON, self.OnUpdatePeaklist)
+        save = wx.Button(p, label="Save fits (png, pdf, svg)")
+        save.Bind(wx.EVT_BUTTON, self.OnSave)
+        for item in [wx.StaticText(p, -1, "Peak:"), self.peak_choice,
+                     self.region_toggle, clear, update, save]:
+            row2.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        controls.Add(row1, 0, wx.ALIGN_CENTER_HORIZONTAL)
+        controls.Add(row2, 0, wx.ALIGN_CENTER_HORIZONTAL)
+        return controls
+
+    # ----------------------------------------------------------- drawing ----
+
+    def find_plane_text(self, plane):
+        value = self.analysis.values[plane]
+        if self.analysis.mode == RELAXATION:
+            text = "delay = {:g} s".format(value)
+        else:
+            text = "\u03bd CPMG = {:g} Hz".format(value)
+            if self.analysis.r2eff and plane in self.analysis.r2eff[0]["reference"]:
+                text += " (reference I0)"
+        return "Plane {}/{}: {}".format(plane + 1, self.nz, text)
+
+    def find_peaks_in_region(self, region):
+        if region is None:
+            return list(range(self.npk))
+        xmin, xmax, ymin, ymax = region
+        return [p for p in range(self.npk)
+                if xmin < self.result.shift1[p] < xmax and ymin < self.result.shift2[p] < ymax]
+
+    def draw_contours(self, ax, plane, show_names=False, subset=None):
+        """Data and fitted contours of one plane, with the fitted peak positions."""
+        result = self.result
+        start = self.contour_max / self.x_val
+        levels = start * 1.2 ** np.arange(20)
+        linewidth = getattr(self.bore.main_frame, "contour_linewidth", 0.5)
+        data_colour = getattr(self.bore.main_frame, "cmap", "#e41a1c")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ax.contour(self.Yg, self.Xg, result.data[plane], levels, colors=data_colour,
+                       linewidths=linewidth)
+            ax.contour(self.Yg, self.Xg, result.data[plane], -levels[::-1],
+                       colors=getattr(self.bore.main_frame, "cmap_neg", "#377eb8"),
+                       linewidths=linewidth)
+            ax.contour(self.Yg, self.Xg, result.model[plane], levels, colors="grey",
+                       linewidths=linewidth)
+            ax.contour(self.Yg, self.Xg, result.model[plane], -levels[::-1], colors="grey",
+                       linewidths=linewidth, linestyles="dashed")
+
+        ax.scatter(result.initial_shift1, result.initial_shift2, s=12, marker="x",
+                   c="grey", zorder=2)
+        inside = set(self.find_peaks_in_region(self.save_region))
+        colours = ["k" if (self.save_region is None or p in inside) else "darkgrey"
+                   for p in range(self.npk)]
+        points = ax.scatter(result.shift1, result.shift2, s=10, c=colours, zorder=3)
+
+        if show_names:
+            for p in (subset if subset is not None else range(self.npk)):
+                if np.isfinite(result.shift1[p]):
+                    ax.annotate(str(result.names[p]), (result.shift1[p], result.shift2[p]),
+                                xytext=(4, 4), textcoords="offset points", fontsize=6)
+
+        ax.legend([Line2D([0], [0], color=data_colour, lw=1.5),
+                   Line2D([0], [0], color="grey", lw=1.5),
+                   Line2D([0], [0], marker="x", color="grey", lw=0),
+                   Line2D([0], [0], marker="o", color="k", lw=0)],
+                  ["Data", "Global fit", "Initial position", "Fitted position"],
+                  fontsize=7, loc="upper right")
+        ax.set_xlabel(self.axis_labels[0])
+        ax.set_ylabel(self.axis_labels[1])
+        return points
+
+    def draw_map(self):
+        if self.map_drawn:
+            xlim, ylim = self.ax_map.get_xlim(), self.ax_map.get_ylim()
+        self.ax_map.clear()
+        self.points = self.draw_contours(self.ax_map, self.plane)
+
+        p = self.selected_peak
+        self.ax_map.plot(self.result.shift1[p], self.result.shift2[p], "o", mfc="none",
+                         mec="darkviolet", ms=12, mew=1.5, zorder=4)
+        if self.save_region is not None:
+            xmin, xmax, ymin, ymax = self.save_region
+            self.ax_map.add_patch(patches.Rectangle((xmin, ymin), xmax - xmin, ymax - ymin,
+                                                    lw=1, edgecolor="green", facecolor="none",
+                                                    ls="--"))
+        self.annotation = self.ax_map.annotate("", xy=(0, 0), xytext=(15, 15),
+                                               textcoords="offset points",
+                                               bbox=dict(boxstyle="round", fc="w"),
+                                               arrowprops=dict(arrowstyle="->"))
+        self.annotation.set_visible(False)
+        self.ax_map.set_title(self.find_plane_text(self.plane), fontsize=10)
+
+        if self.map_drawn:
+            self.ax_map.set_xlim(xlim)
+            self.ax_map.set_ylim(ylim)
+        else:
+            x, y = self.result.x_values, self.result.y_values
+            self.ax_map.set_xlim((max(x), min(x)) if self.ppm_axes[0] else (min(x), max(x)))
+            self.ax_map.set_ylim((max(y), min(y)) if self.ppm_axes[1] else (min(y), max(y)))
+            self.map_drawn = True
+        self.canvas_map.draw_idle()
+
+    def draw_curves(self):
+        self.fig_curves.clear()
+        if self.analysis.mode == CPMG:
+            ax_int = self.fig_curves.add_subplot(211)
+            ax_r2 = self.fig_curves.add_subplot(212)
+        else:
+            ax_int, ax_r2 = self.fig_curves.add_subplot(111), None
+        draw_peak_curves(self.analysis, self.selected_peak, ax_int, ax_r2,
+                         current=self.plane, name=self.result.names[self.selected_peak],
+                         pickable=True)
+        self.canvas_curves.draw_idle()
+
+    def fill_grid(self):
+        headers, rows = build_summary_table(self.result, self.analysis, self.hz_per_ppm,
+                                            self.axis_labels, range(self.npk))
+        self.grid.CreateGrid(len(rows), len(headers))
+        self.grid.SetDefaultCellAlignment(wx.ALIGN_RIGHT, wx.ALIGN_CENTRE)
+        for column, header in enumerate(headers):
+            self.grid.SetColLabelValue(column, header)
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values):
+                self.grid.SetCellValue(row, column, value)
+                self.grid.SetReadOnly(row, column, True)
+            self.grid.SetCellAlignment(row, 0, wx.ALIGN_LEFT, wx.ALIGN_CENTRE)
+        self.size_grid(headers, len(rows))
+
+    def size_grid(self, headers, number_of_rows):
+        """
+        Make every column wide enough for both its numbers and its header, and
+        give the table enough height to show several rows whatever the size of
+        the plots above it.
+        """
+        self.grid.AutoSizeColumns(setAsMin=False)
+
+        dc = wx.ClientDC(self.grid)
+        dc.SetFont(self.grid.GetLabelFont())
+        label_height = 0
+        for column, header in enumerate(headers):
+            text_width, text_height = dc.GetTextExtent(header)
+            label_height = max(label_height, text_height)
+            width = max(self.grid.GetColSize(column), text_width + 24)
+            self.grid.SetColSize(column, width)
+
+        self.grid.SetColLabelSize(label_height + 12)
+        row_label_width = dc.GetTextExtent(str(max(number_of_rows, 1)))[0] + 20
+        self.grid.SetRowLabelSize(max(row_label_width, 40))
+
+        visible_rows = min(max(number_of_rows, 1), 8)
+        height = (self.grid.GetColLabelSize()
+                  + visible_rows * self.grid.GetDefaultRowSize()
+                  + wx.SystemSettings.GetMetric(wx.SYS_HSCROLL_Y) + 6)
+        self.grid.SetMinSize((-1, height))
+        self.grid.SetScrollRate(10, 10)
+
+    # ------------------------------------------------------------ events ----
+
+    def set_plane(self, plane):
+        self.plane = int(np.clip(plane, 0, self.nz - 1))
+        self.plane_slider.SetValue(self.plane)
+        self.plane_text.SetLabel(self.find_plane_text(self.plane))
+        self.draw_map()
+        self.draw_curves()
+
+    def select_peak(self, p, from_grid=False):
+        if p is None or p < 0 or p >= self.npk:
+            return
+        self.selected_peak = int(p)
+        self.peak_choice.SetSelection(self.selected_peak)
+        if not from_grid:
+            self.grid.SelectRow(self.selected_peak)
+            self.grid.MakeCellVisible(self.selected_peak, 0)
+        self.draw_map()
+        self.draw_curves()
+
+    def OnContour(self, event):
+        self.x_val = 10 ** float(self.contour_slider.GetValue())
+        self.draw_map()
+
+    def OnGridSelect(self, event):
+        self.select_peak(event.GetRow(), from_grid=True)
+        event.Skip()
+
+    def OnRegionToggle(self, event):
+        if self.region_toggle.GetValue():
+            turn_off_navigation(self.toolbar_map)
+
+    def on_key(self, event):
+        if event.key == "right":
+            self.set_plane(self.plane + 1)
+        elif event.key == "left":
+            self.set_plane(self.plane - 1)
+
+    def on_curve_pick(self, event):
+        indexes = getattr(event.artist, "plane_indexes", None)
+        if indexes is None or len(event.ind) == 0 or len(indexes) == 0:
+            return
+        self.set_plane(indexes[int(event.ind[0])])
+
+    def on_map_press(self, event):
+        if navigation_active(self.toolbar_map) or event.inaxes is not self.ax_map:
+            return
+        if self.region_toggle.GetValue():
+            self.dragger.press(event)
+            return
+        contains, details = self.points.contains(event)
+        if contains:
+            self.select_peak(int(details["ind"][0]))
+
+    def on_map_motion(self, event):
+        if self.dragger.motion(event) or event.inaxes is not self.ax_map:
+            return
+        contains, details = self.points.contains(event)
+        if contains:
+            p = int(details["ind"][0])
+            self.annotation.xy = (self.result.shift1[p], self.result.shift2[p])
+            self.annotation.set_text(str(self.result.names[p]))
+            self.annotation.set_visible(True)
+            self.canvas_map.draw_idle()
+        elif self.annotation.get_visible():
+            self.annotation.set_visible(False)
+            self.canvas_map.draw_idle()
+
+    def on_map_release(self, event):
+        self.dragger.release(event)
+
+    def on_region_selected(self, region):
+        self.save_region = region
+        self.draw_map()
+
+    def OnUpdatePeaklist(self, event):
+        try:
+            updated = self.bore.apply_fitted_positions(self.result)
+        except RuntimeError:
+            message(self, "The pseudo-3D window has been closed.")
+            return
+        message(self, "The positions of {} peaks in the pseudo-3D window have been "
+                "updated to the fitted positions.".format(updated))
+
+    # -------------------------------------------------------------- save ----
+
+    def OnSave(self, event):
+        if self.save_region is None:
+            if message(self, "No region has been selected. Save the fits of all {} "
+                       "fitted peaks?".format(self.npk), style=wx.YES_NO) != wx.ID_YES:
+                return
+        indexes = [p for p in self.find_peaks_in_region(self.save_region)
+                   if np.isfinite(self.result.shift1[p])]
+        if len(indexes) == 0:
+            message(self, "There are no fitted peaks in the selected region.")
+            return
+
+        folder = os.path.join(os.getcwd(), "fits")
+        if os.path.exists(os.path.join(folder, "summary.txt")):
+            if message(self, "{} already holds saved fits. Overwrite them?".format(folder),
+                       style=wx.YES_NO) != wx.ID_YES:
+                return
+
+        try:
+            with wx.BusyCursor():
+                self.save_fits(folder, indexes)
+        except OSError as error:
+            message(self, "The fits could not be saved ({}).".format(error))
+            return
+        message(self, "The fits of {} peaks have been saved in {}. The plots are in "
+                "plots/png, plots/pdf and plots/svg.".format(len(indexes), folder))
+
+    def save_fits(self, folder, indexes):
+        plots = os.path.join(folder, "plots")
+        os.makedirs(plots, exist_ok=True)
+        analysis, result = self.analysis, self.result
+
+        header = [
+            "# Pseudo-3D global fit, saved {}".format(datetime.datetime.now().isoformat(timespec="seconds")),
+            "# Analysis: {}".format(analysis.mode),
+            "# Values (one per plane): {}".format(", ".join("{:g}".format(v) for v in analysis.values)),
+        ]
+        if analysis.mode == CPMG:
+            header.append("# T relax (s): {:g}. The first plane is the reference (I0).".format(analysis.t_relax))
+        if self.save_region is not None:
+            header.append("# Region: {} {:.4f}-{:.4f}, {} {:.4f}-{:.4f}".format(
+                self.axis_labels[0], self.save_region[0], self.save_region[1],
+                self.axis_labels[1], self.save_region[2], self.save_region[3]))
+        header.append("# Linewidths are full widths at half maximum of the fitted Gaussians.")
+        header.append("# Intensity errors come from the differences between planes with repeated "
+                      "values ('duplicates'), or without repeats from the RMS noise of each plane "
+                      "('spectral noise'), in which case the parameter errors are scaled by the "
+                      "reduced chi2 of the exponential fit.")
+
+        if analysis.bootstrap is not None:
+            header.append(
+                "# Rate errors: bootstrap with {} samples, method '{}', seed {}. Errors are "
+                "standard deviations of the bootstrap distributions; intervals are {:g}% "
+                "percentile intervals.".format(
+                    analysis.bootstrap["samples"], analysis.bootstrap["method"],
+                    analysis.bootstrap["seed"], CONFIDENCE))
+        else:
+            header.append("# Rate errors: covariance matrix of the exponential fit "
+                          "(CPMG: error propagation).")
+
+        headers, rows = build_summary_table(result, analysis, self.hz_per_ppm,
+                                            self.axis_labels, indexes)
+        with open(os.path.join(folder, "summary.txt"), "w") as file:
+            file.write("\n".join(header) + "\n")
+            file.write("\t".join(headers) + "\n")
+            for row in rows:
+                file.write("\t".join(row) + "\n")
+
+        with open(os.path.join(folder, "intensities.txt"), "w") as file:
+            file.write("\n".join(header) + "\n")
+            columns = ["Plane", "Value"]
+            for p in indexes:
+                columns += [str(result.names[p]), str(result.names[p]) + "_error"]
+            file.write("\t".join(columns) + "\n")
+            for z in range(self.nz):
+                line = [str(z + 1), "{:g}".format(analysis.values[z])]
+                for p in indexes:
+                    line += [format_number(analysis.intensities[p, z], 8),
+                             format_number(analysis.errors[p, z], 6)]
+                file.write("\t".join(line) + "\n")
+
+        if analysis.mode == CPMG:
+            with open(os.path.join(folder, "r2eff.txt"), "w") as file:
+                file.write("\n".join(header) + "\n")
+                columns = ["Plane", "nu_CPMG (Hz)"]
+                for p in indexes:
+                    name = str(result.names[p])
+                    columns += [name + "_R2eff", name + "_error", name + "_low", name + "_high"]
+                file.write("\t".join(columns) + "\n")
+                others = analysis.r2eff[indexes[0]]["indexes"]
+                for k, z in enumerate(others):
+                    line = [str(z + 1), "{:g}".format(analysis.values[z])]
+                    for p in indexes:
+                        r2 = analysis.r2eff[p]
+                        line += [format_number(r2["r2"][k], 6), format_number(r2["r2_err"][k], 6),
+                                 format_number(r2["r2_low"][k], 6), format_number(r2["r2_high"][k], 6)]
+                    file.write("\t".join(line) + "\n")
+
+        if analysis.mode == RELAXATION and analysis.bootstrap is not None:
+            samples_folder = os.path.join(folder, "bootstrap")
+            os.makedirs(samples_folder, exist_ok=True)
+            for p in indexes:
+                fit = analysis.exp_fits[p]
+                if fit.get("R_samples") is None:
+                    continue
+                np.savetxt(
+                    os.path.join(samples_folder, safe_file_name(result.names[p]) + ".txt"),
+                    np.column_stack([fit["I0_samples"], fit["R_samples"]]),
+                    header="Bootstrap samples ({})\nI0\tR (1/s)".format(fit["error_method"]),
+                    delimiter="\t",
+                )
+
+        # One plot per peak, in each format
+        for p in indexes:
+            if analysis.mode == CPMG:
+                figure = Figure(figsize=(10, 4))
+                FigureCanvasAgg(figure)
+                ax_int, ax_r2 = figure.subplots(1, 2)
+            else:
+                figure = Figure(figsize=(6, 4.5))
+                FigureCanvasAgg(figure)
+                ax_int, ax_r2 = figure.add_subplot(111), None
+            draw_peak_curves(analysis, p, ax_int, ax_r2, name=result.names[p])
+            figure.tight_layout()
+            save_figure(figure, plots, safe_file_name(result.names[p]))
+
+        # An overview of the data and fit, in each format
+        figure = Figure(figsize=(8, 7))
+        FigureCanvasAgg(figure)
+        ax = figure.add_subplot(111)
+        self.draw_contours(ax, 0, show_names=True, subset=indexes)
+        if self.save_region is not None:
+            xmin, xmax, ymin, ymax = self.save_region
+            ax.set_xlim((xmax, xmin) if self.ppm_axes[0] else (xmin, xmax))
+            ax.set_ylim((ymax, ymin) if self.ppm_axes[1] else (ymin, ymax))
+        else:
+            ax.set_xlim(self.ax_map.get_xlim())
+            ax.set_ylim(self.ax_map.get_ylim())
+        ax.set_title("Plane 1: data and global fit")
+        figure.tight_layout()
+        for extension in PLOT_FORMATS:
+            figure.savefig(os.path.join(folder, "overview_plane1." + extension), dpi=150)
+
+# class Pseudo3DFitBore(wx.Frame):
+#     """
+#     Shows a plane (or the sum of the planes) of a pseudo-3D with the intensity
+#     through the pseudo dimension at the clicked position. 2D peaks can be read
+#     in or picked, and fitted globally through all planes.
+
+#     The pseudo dimension is the Z dimension of the 3D window, so the data
+#     orientation there should have the pseudo dimension as Z.
+#     """
+
+#     def __init__(self, title, parent):
+#         self.main_frame = parent
+#         displays = [wx.Display(i) for i in range(wx.Display.GetCount())]
+#         index = max(wx.Display.GetFromWindow(parent), 0)
+#         size = displays[index].GetGeometry().GetSize()
+#         wx.Frame.__init__(self, parent=parent, title=title,
+#                           size=(int(0.9 * size[0]), int(0.85 * size[1])))
+
+#         self.panel = wx.Panel(self, -1)
+#         self.main_sizer = wx.BoxSizer(wx.VERTICAL)
+#         self.panel.SetSizer(self.main_sizer)
+
+#         self.fig = Figure()
+#         self.canvas = FigCanvas(self.panel, -1, self.fig)
+#         self.toolbar = NavigationToolbar(self.canvas)
+#         self.main_sizer.Add(self.canvas, 10, wx.EXPAND)
+#         self.main_sizer.Add(self.toolbar, 0, wx.EXPAND)
+
+#         self.peaks = {"peak_name": [], "shift1": [], "shift2": []}
+#         self.peaklist_file = ""
+#         self.selected_region = None
+#         self.selected_indexes = []
+#         self.cross_position = None
+#         self.x_val = 10.0
+#         self.sum_cache = (None, None)
+#         self.points = None
+#         self.result_windows = []
+
+#         self.make_controls()
+
+#         self.ax, self.ax_trace = self.fig.subplots(1, 2, gridspec_kw={"width_ratios": [3, 1.4]})
+#         self.dragger = RegionDragger(lambda: self.ax, self.canvas, self.on_region_selected)
+#         self.canvas.mpl_connect("button_press_event", self.on_press)
+#         self.canvas.mpl_connect("motion_notify_event", self.on_motion)
+#         self.canvas.mpl_connect("button_release_event", self.on_release)
+
+#         self.draw_plane(reset_limits=True)
+#         self.draw_trace()
+#         self.Show()
+
+#     # ------------------------------------------------------------ controls --
+
+#     def make_controls(self):
+#         p = self.panel
+
+#         # Display
+#         box = wx.StaticBox(p, -1, "Display")
+#         display = wx.StaticBoxSizer(box, wx.HORIZONTAL)
+#         self.dimension_text = wx.StaticText(box, -1, "")
+#         self.view_choice = wx.Choice(box, choices=[])
+#         self.view_choice.Bind(wx.EVT_CHOICE, lambda e: self.draw_plane())
+#         self.contour_slider = FloatSlider(box, id=-1, value=1, minval=0, maxval=3,
+#                                           res=0.05, size=(200, 25))
+#         self.contour_slider.Bind(wx.EVT_SLIDER, self.OnContour)
+#         refresh = wx.Button(box, label="Refresh from 3D window")
+#         refresh.Bind(wx.EVT_BUTTON, lambda e: self.refresh())
+#         for item in [wx.StaticText(box, -1, "Show:"), self.view_choice,
+#                      wx.StaticText(box, -1, "Contour start = max/x:"),
+#                      self.contour_slider, refresh, self.dimension_text]:
+#             display.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+#         # Peaks
+#         box = wx.StaticBox(p, -1, "2D peaks")
+#         peaks = wx.StaticBoxSizer(box, wx.HORIZONTAL)
+#         load = wx.Button(box, label="Load 2D peaklist")
+#         load.Bind(wx.EVT_BUTTON, self.OnLoadPeaklist)
+#         self.peaklist_text = wx.StaticText(box, -1, "No peaks")
+#         self.threshold_box = wx.TextCtrl(box, value="10.0", size=(50, -1))
+#         pick = wx.Button(box, label="Pick peaks on shown plane")
+#         pick.Bind(wx.EVT_BUTTON, self.OnPickPeaks)
+#         self.region_toggle = wx.ToggleButton(box, label="Select region (drag)")
+#         self.region_toggle.Bind(wx.EVT_TOGGLEBUTTON, self.OnRegionToggle)
+#         fit_region = wx.Button(box, label="Fit peaks in region")
+#         fit_region.Bind(wx.EVT_BUTTON, lambda e: self.run_fit(selected_only=True))
+#         fit_all = wx.Button(box, label="Fit all peaks")
+#         fit_all.Bind(wx.EVT_BUTTON, lambda e: self.run_fit(selected_only=False))
+#         for item in [load, self.peaklist_text, wx.StaticText(box, -1, "Threshold (%):"),
+#                      self.threshold_box, pick, self.region_toggle, fit_region, fit_all]:
+#             peaks.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+#         # Pseudo dimension
+#         box = wx.StaticBox(p, -1, "Pseudo dimension (one value per plane, in the order of the data)")
+#         pseudo = wx.StaticBoxSizer(box, wx.HORIZONTAL)
+#         self.mode_choice = wx.Choice(box, choices=[RELAXATION, CPMG])
+#         self.mode_choice.SetSelection(0)
+#         self.mode_choice.Bind(wx.EVT_CHOICE, self.OnModeChoice)
+#         self.values_label = wx.StaticText(box, -1, "Delays (s):")
+#         self.values_box = wx.TextCtrl(box, value="", size=(380, -1))
+#         self.values_box.SetToolTip(
+#             "Relaxation: the delay of each plane (units s, ms or us may be added). "
+#             "CPMG: the CPMG frequency (Hz) of each plane, the first plane being the "
+#             "reference without the relaxation delay. Repeated values are used to "
+#             "estimate the intensity errors."
+#         )
+#         self.values_box.Bind(wx.EVT_TEXT, self.OnValuesChanged)
+#         load_values = wx.Button(box, label="Load list...")
+#         load_values.Bind(wx.EVT_BUTTON, self.OnLoadValues)
+#         self.t_relax_label = wx.StaticText(box, -1, "T relax (s):")
+#         self.t_relax_box = wx.TextCtrl(box, value="0.04", size=(60, -1))
+#         self.values_info = wx.StaticText(box, -1, "")
+#         for item in [self.mode_choice, self.values_label, self.values_box, load_values,
+#                      self.t_relax_label, self.t_relax_box, self.values_info]:
+#             pseudo.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+#         for sizer in [display, peaks, pseudo]:
+#             self.main_sizer.Add(sizer, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.ALL, 3)
+
+#         self.OnModeChoice(None)
+
+#     # -------------------------------------------------------------- data ----
+
+#     def find_data(self):
+#         return self.main_frame.nmrdata.data
+
+#     def find_axes(self):
+#         data = self.find_data()
+#         x = np.asarray(getattr(self.main_frame, "new_x_ppms", self.main_frame.ppms_0), float)
+#         y = np.asarray(getattr(self.main_frame, "new_y_ppms", self.main_frame.ppms_1), float)
+#         if len(x) != data.shape[1] or len(y) != data.shape[2]:
+#             x = np.asarray(self.main_frame.ppms_0, float)
+#             y = np.asarray(self.main_frame.ppms_1, float)
+#         return x, y
+
+#     def find_axis_labels(self):
+#         try:
+#             return [self.main_frame.ax.get_xlabel(), self.main_frame.ax.get_ylabel()]
+#         except (AttributeError, RuntimeError):
+#             return ["", ""]
+
+#     def find_plane_count(self):
+#         return self.find_data().shape[0]
+
+#     def find_shown_plane(self):
+#         """The 2D data which is drawn: the sum of all planes or one plane."""
+#         data = self.find_data()
+#         selection = self.view_choice.GetSelection()
+#         if selection <= 0:
+#             key = (id(data), data.shape)
+#             if self.sum_cache[0] != key:
+#                 self.sum_cache = (key, np.real(data).sum(axis=0))
+#             return self.sum_cache[1]
+#         return np.real(data[selection - 1])
+
+#     def find_mode(self):
+#         return self.mode_choice.GetStringSelection()
+
+#     def read_values(self, quiet=True):
+#         nz = self.find_plane_count()
+#         try:
+#             values = parse_value_list(self.values_box.GetValue())
+#         except ValueError as error:
+#             if not quiet:
+#                 message(self, "The list of values could not be read: {}.".format(error))
+#             return None
+#         if len(values) != nz:
+#             if not quiet:
+#                 message(self, "{} values have been given but the data has {} planes. "
+#                         "Please give one value per plane, in the order of the data."
+#                         .format(len(values), nz))
+#             return None
+#         return values
+
+#     def read_t_relax(self):
+#         try:
+#             t = float(self.t_relax_box.GetValue())
+#             if t > 0:
+#                 return t
+#         except ValueError:
+#             pass
+#         message(self, "The relaxation time T relax must be a number greater than zero (in s).")
+#         return None
+
+#     def find_hz_per_ppm(self):
+#         out = []
+#         for name, flag in [("uc0", "ppm_axis_0"), ("uc1", "ppm_axis_1")]:
+#             uc = getattr(self.main_frame, name, None)
+#             if uc is None or getattr(self.main_frame, flag, True) == False:
+#                 out.append(None)
+#                 continue
+#             try:
+#                 ppm = uc.ppm(1) - uc.ppm(0)
+#                 hz = uc.hz(1) - uc.hz(0)
+#                 out.append(abs(hz / ppm) if ppm != 0 else None)
+#             except Exception:
+#                 out.append(None)
+#         return out
+
+#     # ----------------------------------------------------------- drawing ----
+
+#     def refresh(self):
+#         self.sum_cache = (None, None)
+#         self.draw_plane(reset_limits=True)
+#         self.draw_trace()
+
+#     def update_view_choice(self):
+#         nz = self.find_plane_count()
+#         if self.view_choice.GetCount() != nz + 1:
+#             self.view_choice.SetItems(["Sum of all planes"] +
+#                                       ["Plane {}".format(i + 1) for i in range(nz)])
+#             self.view_choice.SetSelection(1)
+#         try:
+#             z_name = self.main_frame.z_label.GetLabel()
+#         except (AttributeError, RuntimeError):
+#             z_name = "Z"
+#         self.dimension_text.SetLabel("Pseudo dimension: {} ({} planes)".format(z_name, nz))
+#         self.OnValuesChanged(None)
+
+#     def draw_plane(self, reset_limits=False):
+#         self.update_view_choice()
+#         x, y = self.find_axes()
+#         if not reset_limits:
+#             xlim, ylim = self.ax.get_xlim(), self.ax.get_ylim()
+#         self.ax.clear()
+
+#         plane = self.find_shown_plane()
+#         start = np.max(np.abs(plane)) / self.x_val
+#         levels = start * 1.2 ** np.arange(20)
+#         X, Y = np.meshgrid(y, x)
+#         linewidth = getattr(self.main_frame, "contour_linewidth", 0.5)
+#         with warnings.catch_warnings():
+#             warnings.simplefilter("ignore")
+#             self.ax.contour(Y, X, plane, levels, colors=getattr(self.main_frame, "cmap", "#e41a1c"),
+#                             linewidths=linewidth)
+#             self.ax.contour(Y, X, plane, -levels[::-1],
+#                             colors=getattr(self.main_frame, "cmap_neg", "#377eb8"),
+#                             linewidths=linewidth)
+
+#         self.points = None
+#         if len(self.peaks["peak_name"]) > 0:
+#             colours = ["darkviolet" if i in self.selected_indexes else "k"
+#                        for i in range(len(self.peaks["peak_name"]))]
+#             self.points = self.ax.scatter(self.peaks["shift1"], self.peaks["shift2"],
+#                                           s=8, c=colours, zorder=3, picker=5)
+#         self.annotation = self.ax.annotate("", xy=(0, 0), xytext=(15, 15),
+#                                            textcoords="offset points",
+#                                            bbox=dict(boxstyle="round", fc="w"),
+#                                            arrowprops=dict(arrowstyle="->"))
+#         self.annotation.set_visible(False)
+
+#         if self.selected_region is not None:
+#             xmin, xmax, ymin, ymax = self.selected_region
+#             self.ax.add_patch(patches.Rectangle((xmin, ymin), xmax - xmin, ymax - ymin,
+#                                                 lw=1, edgecolor="darkviolet",
+#                                                 facecolor="none", ls="--"))
+#         if self.cross_position is not None:
+#             self.ax.plot(*self.cross_position, marker="X", color="k", zorder=4)
+
+#         labels = self.find_axis_labels()
+#         self.ax.set_xlabel(labels[0])
+#         self.ax.set_ylabel(labels[1])
+
+#         if reset_limits:
+#             try:
+#                 self.ax.set_xlim(*self.main_frame.x_limits(x))
+#                 self.ax.set_ylim(*self.main_frame.y_limits(y))
+#             except (AttributeError, TypeError):
+#                 self.ax.set_xlim(max(x), min(x))
+#                 self.ax.set_ylim(max(y), min(y))
+#         else:
+#             self.ax.set_xlim(xlim)
+#             self.ax.set_ylim(ylim)
+
+#         title = self.view_choice.GetStringSelection()
+#         if self.peaklist_file:
+#             title += " - " + os.path.basename(self.peaklist_file)
+#         self.ax.set_title(title, fontsize=10)
+#         self.canvas.draw_idle()
+
+#     def draw_trace(self):
+#         self.ax_trace.clear()
+#         if self.cross_position is None:
+#             self.ax_trace.text(0.5, 0.5, "Click the spectrum to see\nthe intensity through\n"
+#                                "the pseudo dimension", ha="center", va="center",
+#                                transform=self.ax_trace.transAxes)
+#             self.canvas.draw_idle()
+#             return
+
+#         data = self.find_data()
+#         x, y = self.find_axes()
+#         i = int(np.argmin(np.abs(x - self.cross_position[0])))
+#         j = int(np.argmin(np.abs(y - self.cross_position[1])))
+#         trace = np.real(data[:, i, j])
+
+#         values = self.read_values(quiet=True)
+#         if values is None:
+#             values, label = np.arange(1, len(trace) + 1), "Plane"
+#         else:
+#             label = value_axis_label(self.find_mode())
+
+#         self.ax_trace.plot(values, trace, "o-", ms=3, lw=0.8, color="tab:red")
+#         shown = self.view_choice.GetSelection() - 1
+#         if 0 <= shown < len(trace):
+#             self.ax_trace.plot(values[shown], trace[shown], "o", mfc="none", mec="k", ms=9)
+#         self.ax_trace.axhline(0, color="grey", lw=0.5)
+#         self.ax_trace.set_xlabel(label)
+#         self.ax_trace.set_ylabel("Intensity")
+#         self.ax_trace.set_title("At ({:.3f}, {:.3f})".format(x[i], y[j]), fontsize=10)
+#         self.canvas.draw_idle()
+
+#     # ------------------------------------------------------------ events ----
+
+#     def OnContour(self, event):
+#         self.x_val = 10 ** float(self.contour_slider.GetValue())
+#         self.draw_plane()
+
+#     def OnModeChoice(self, event):
+#         cpmg = self.find_mode() == CPMG
+#         self.values_label.SetLabel("CPMG frequencies (Hz):" if cpmg else "Delays (s):")
+#         self.t_relax_label.Enable(cpmg)
+#         self.t_relax_box.Enable(cpmg)
+#         self.panel.Layout()
+#         if event is not None:
+#             self.draw_trace()
+
+#     def OnValuesChanged(self, event):
+#         nz = self.find_plane_count()
+#         try:
+#             values = parse_value_list(self.values_box.GetValue())
+#             count = len(values)
+#             repeats = len(find_duplicate_groups(values)) if count == nz else 0
+#             text = "{} of {} values".format(count, nz)
+#             if count == nz:
+#                 text += ", {} repeated value{}".format(repeats, "" if repeats == 1 else "s")
+#             colour = wx.Colour(0, 120, 0) if count == nz else wx.Colour(180, 0, 0)
+#         except ValueError:
+#             text, colour = "The list cannot be read", wx.Colour(180, 0, 0)
+#         self.values_info.SetLabel(text)
+#         self.values_info.SetForegroundColour(colour)
+#         self.panel.Layout()
+#         if event is not None and hasattr(self, "ax_trace"):
+#             self.draw_trace()
+
+#     def OnLoadValues(self, event):
+#         dlg = wx.FileDialog(self, "Select the list of delays / CPMG frequencies",
+#                             style=wx.FD_OPEN)
+#         dlg.SetDirectory(os.getcwd())
+#         if dlg.ShowModal() != wx.ID_OK:
+#             dlg.Destroy()
+#             return
+#         path = dlg.GetPath()
+#         dlg.Destroy()
+#         try:
+#             with open(path) as file:
+#                 values = parse_value_list(file.read())
+#         except (OSError, ValueError) as error:
+#             message(self, "The list could not be read ({}).".format(error))
+#             return
+#         self.values_box.SetValue(", ".join("{:g}".format(v) for v in values))
+
+#     def OnRegionToggle(self, event):
+#         if self.region_toggle.GetValue() and navigation_active(self.toolbar):
+#             mode = str(self.toolbar.mode).lower()
+#             if "pan" in mode:
+#                 self.toolbar.pan()
+#             elif "zoom" in mode:
+#                 self.toolbar.zoom()
+
+#     def on_press(self, event):
+#         if navigation_active(self.toolbar) or event.inaxes is not self.ax:
+#             return
+#         if self.region_toggle.GetValue():
+#             self.dragger.press(event)
+#             return
+
+#         self.cross_position = (event.xdata, event.ydata)
+#         if self.points is not None:
+#             contains, details = self.points.contains(event)
+#             if contains:
+#                 index = int(details["ind"][0])
+#                 self.cross_position = (self.peaks["shift1"][index], self.peaks["shift2"][index])
+#                 if self.selected_region is None:
+#                     self.selected_indexes = [index]
+#         self.draw_plane()
+#         self.draw_trace()
+
+#     def on_motion(self, event):
+#         if self.dragger.motion(event):
+#             return
+#         if self.points is None or event.inaxes is not self.ax:
+#             return
+#         contains, details = self.points.contains(event)
+#         if contains:
+#             index = int(details["ind"][0])
+#             self.annotation.xy = (self.peaks["shift1"][index], self.peaks["shift2"][index])
+#             self.annotation.set_text(self.peaks["peak_name"][index])
+#             self.annotation.set_visible(True)
+#             self.canvas.draw_idle()
+#         elif self.annotation.get_visible():
+#             self.annotation.set_visible(False)
+#             self.canvas.draw_idle()
+
+#     def on_release(self, event):
+#         self.dragger.release(event)
+
+#     def on_region_selected(self, region):
+#         self.selected_region = region
+#         xmin, xmax, ymin, ymax = region
+#         self.selected_indexes = [
+#             i for i in range(len(self.peaks["peak_name"]))
+#             if xmin < self.peaks["shift1"][i] < xmax and ymin < self.peaks["shift2"][i] < ymax
+#         ]
+#         self.draw_plane()
+
+#     # ------------------------------------------------------------- peaks ----
+
+#     def set_peaks(self, names, shift1, shift2, source):
+#         x, y = self.find_axes()
+
+#         def fraction_inside(values, axis):
+#             values = np.asarray(values, float)
+#             return np.mean((values > np.min(axis)) & (values < np.max(axis))) if len(values) else 0
+
+#         straight = fraction_inside(shift1, x) + fraction_inside(shift2, y)
+#         swapped = fraction_inside(shift2, x) + fraction_inside(shift1, y)
+#         if swapped > straight:
+#             shift1, shift2 = shift2, shift1
+#         if max(straight, swapped) == 0:
+#             message(self, "None of the peaks lie within the spectrum. They have been "
+#                     "loaded anyway, please check the peaklist and data orientation.")
+
+#         self.peaks = {"peak_name": list(names), "shift1": [float(v) for v in shift1],
+#                       "shift2": [float(v) for v in shift2]}
+#         self.peaklist_file = source
+#         self.selected_region = None
+#         self.selected_indexes = []
+#         self.peaklist_text.SetLabel("{} peaks ({})".format(len(names), os.path.basename(source)))
+#         self.panel.Layout()
+#         self.draw_plane()
+
+#     def OnLoadPeaklist(self, event):
+#         dlg = wx.FileDialog(self, "Select the 2D peaklist", style=wx.FD_OPEN)
+#         dlg.SetDirectory(os.getcwd())
+#         if dlg.ShowModal() != wx.ID_OK:
+#             dlg.Destroy()
+#             return
+#         path = dlg.GetPath()
+#         dlg.Destroy()
+
+#         names, shift1, shift2 = [], [], []
+#         try:
+#             with open(path) as file:
+#                 for line in file:
+#                     parts = line.split()
+#                     if len(parts) < 3:
+#                         continue
+#                     try:
+#                         a, b = float(parts[1]), float(parts[2])
+#                     except ValueError:
+#                         continue  # the header
+#                     names.append(parts[0])
+#                     shift1.append(a)
+#                     shift2.append(b)
+#         except OSError as error:
+#             message(self, "The peaklist could not be read ({}).".format(error))
+#             return
+#         if len(names) == 0:
+#             message(self, "No peaks could be read from {}.".format(path))
+#             return
+#         self.set_peaks(names, shift1, shift2, path)
+
+#     def OnPickPeaks(self, event):
+#         if len(self.peaks["peak_name"]) > 0:
+#             if message(self, "Replace the current peaks with newly picked peaks?",
+#                        style=wx.YES_NO) != wx.ID_YES:
+#                 return
+#         plane = self.find_shown_plane()
+#         try:
+#             pthres, nthres = find_pick_thresholds(plane, float(self.threshold_box.GetValue()),
+#                                                   "Positive Peaks")
+#         except ValueError:
+#             message(self, "The threshold must be a number between 0 and 100.")
+#             return
+#         picked = pick_peaks(plane, pthres, nthres, "thres", msep=[1, 1])
+#         if picked is None or len(picked) == 0:
+#             message(self, "No peaks were found, try a lower threshold.")
+#             return
+#         x, y = self.find_axes()
+#         shift1 = [x[int(round(v))] for v in picked["Y_AXIS"]]
+#         shift2 = [y[int(round(v))] for v in picked["X_AXIS"]]
+#         names = [str(i + 1) for i in range(len(shift1))]
+#         self.set_peaks(names, shift1, shift2, "picked on " + self.view_choice.GetStringSelection())
+
+#     def apply_fitted_positions(self, result):
+#         updated = 0
+#         for n, index in enumerate(result.peak_indexes):
+#             if not (np.isfinite(result.shift1[n]) and np.isfinite(result.shift2[n])):
+#                 continue
+#             if index < len(self.peaks["peak_name"]) and self.peaks["peak_name"][index] == result.names[n]:
+#                 self.peaks["shift1"][index] = float(result.shift1[n])
+#                 self.peaks["shift2"][index] = float(result.shift2[n])
+#                 updated += 1
+#         self.draw_plane()
+#         return updated
+
+#     # --------------------------------------------------------------- fit ----
+
+#     def run_fit(self, selected_only):
+#         if len(self.peaks["peak_name"]) == 0:
+#             message(self, "Please load or pick some 2D peaks first.")
+#             return
+#         if selected_only:
+#             if self.selected_region is None or len(self.selected_indexes) == 0:
+#                 message(self, "Please select a region containing peaks with the "
+#                         "'Select region (drag)' button first.")
+#                 return
+#             indexes = list(self.selected_indexes)
+#         else:
+#             indexes = list(range(len(self.peaks["peak_name"])))
+
+#         mode = self.find_mode()
+#         values = self.read_values(quiet=False)
+#         if values is None:
+#             return
+#         t_relax = None
+#         if mode == CPMG:
+#             t_relax = self.read_t_relax()
+#             if t_relax is None:
+#                 return
+
+#         peaks = [{"name": self.peaks["peak_name"][i], "shift1": self.peaks["shift1"][i],
+#                   "shift2": self.peaks["shift2"][i], "index": i} for i in indexes]
+#         x, y = self.find_axes()
+#         fitter = GlobalPseudo3DFit(self.find_data(), x, y, peaks,
+#                                    self.selected_region if selected_only else None)
+
+#         dialog = wx.ProgressDialog("Fitting peaks", "Preparing the fit...", maximum=100,
+#                                    parent=self,
+#                                    style=wx.PD_APP_MODAL | wx.PD_CAN_ABORT | wx.PD_ELAPSED_TIME)
+
+#         def progress(done, total, text):
+#             keep_going, skip = dialog.Update(int(99 * done / max(total, 1)), text)
+#             return keep_going
+
+#         try:
+#             result = fitter.run(progress)
+#         except FitCancelled:
+#             return
+#         except Exception as error:
+#             message(self, "The fit failed ({}). Please check that the peaks sit close "
+#                     "to their maxima and try again.".format(error))
+#             return
+#         finally:
+#             dialog.Destroy()
+
+#         if len(result.failed) > 0:
+#             names = ", ".join(", ".join(group) for group, error in result.failed)
+#             message(self, "The fit failed for the following peaks, which are left out: "
+#                     + names)
+
+#         analysis = PseudoDimensionAnalysis(mode, values, result.intensities,
+#                                            result.fit_errors, t_relax)
+#         window = Pseudo3DFitWindow(
+#             self, result, analysis, self.find_hz_per_ppm(), self.find_axis_labels(),
+#             (getattr(self.main_frame, "ppm_axis_0", True), getattr(self.main_frame, "ppm_axis_1", True)),
+#         )
+#         self.result_windows.append(window)
+
+
+# # --------------------------------------------------------------------------- #
+# # Result window
+# # --------------------------------------------------------------------------- #
+
+
+# class Pseudo3DFitWindow(wx.Frame):
+#     """
+#     The result of a global pseudo-3D fit: the data and fit for each plane,
+#     intensities through the pseudo dimension (and R2,eff for CPMG), a table of
+#     the fitted values, and saving of everything to a folder called fits.
+#     """
+
+#     def __init__(self, parent, result, analysis, hz_per_ppm, axis_labels, ppm_axes):
+#         displays = [wx.Display(i) for i in range(wx.Display.GetCount())]
+#         index = max(wx.Display.GetFromWindow(parent), 0)
+#         size = displays[index].GetGeometry().GetSize()
+#         wx.Frame.__init__(self, parent=parent, title="Pseudo-3D fit result",
+#                           size=(int(0.9 * size[0]), int(0.88 * size[1])))
+
+#         self.bore = parent
+#         self.result = result
+#         self.analysis = analysis
+#         self.hz_per_ppm = hz_per_ppm
+#         self.axis_labels = axis_labels
+#         self.ppm_axes = ppm_axes
+#         self.nz = result.intensities.shape[1]
+#         self.npk = len(result.names)
+#         self.plane = 0
+#         self.selected_peak = 0
+#         self.save_region = None
+#         self.x_val = 10.0
+#         self.map_drawn = False
+#         self.Xg, self.Yg = np.meshgrid(result.y_values, result.x_values)
+#         self.contour_max = np.max(np.abs(result.data)) if result.data.size else 1.0
+
+#         self.panel = wx.Panel(self, -1)
+#         sizer = wx.BoxSizer(wx.VERTICAL)
+#         self.panel.SetSizer(sizer)
+
+#         plots = wx.BoxSizer(wx.HORIZONTAL)
+#         left, right = wx.BoxSizer(wx.VERTICAL), wx.BoxSizer(wx.VERTICAL)
+#         self.fig_map = Figure()
+#         self.canvas_map = FigCanvas(self.panel, -1, self.fig_map)
+#         self.toolbar_map = NavigationToolbar(self.canvas_map)
+#         left.Add(self.canvas_map, 1, wx.EXPAND)
+#         left.Add(self.toolbar_map, 0, wx.EXPAND)
+#         self.fig_curves = Figure()
+#         self.canvas_curves = FigCanvas(self.panel, -1, self.fig_curves)
+#         self.toolbar_curves = NavigationToolbar(self.canvas_curves)
+#         right.Add(self.canvas_curves, 1, wx.EXPAND)
+#         right.Add(self.toolbar_curves, 0, wx.EXPAND)
+#         plots.Add(left, 3, wx.EXPAND)
+#         plots.Add(right, 2, wx.EXPAND)
+#         sizer.Add(plots, 5, wx.EXPAND)
+
+#         sizer.Add(self.make_controls(), 0, wx.ALIGN_CENTER_HORIZONTAL | wx.ALL, 4)
+
+#         self.grid = gridlib.Grid(self.panel)
+#         self.grid.Bind(gridlib.EVT_GRID_SELECT_CELL, self.OnGridSelect)
+#         sizer.Add(self.grid, 2, wx.EXPAND | wx.ALL, 4)
+
+#         self.ax_map = self.fig_map.add_subplot(111)
+#         self.dragger = RegionDragger(lambda: self.ax_map, self.canvas_map, self.on_region_selected)
+#         self.canvas_map.mpl_connect("button_press_event", self.on_map_press)
+#         self.canvas_map.mpl_connect("motion_notify_event", self.on_map_motion)
+#         self.canvas_map.mpl_connect("button_release_event", self.on_map_release)
+#         self.canvas_map.mpl_connect("key_press_event", self.on_key)
+#         self.canvas_curves.mpl_connect("pick_event", self.on_curve_pick)
+#         self.canvas_curves.mpl_connect("key_press_event", self.on_key)
+
+#         self.fill_grid()
+#         self.set_plane(0)
+#         self.Show()
+
+#     def make_controls(self):
+#         p = self.panel
+#         controls = wx.BoxSizer(wx.HORIZONTAL)
+
+#         previous = wx.Button(p, label="\u25c0 Previous")
+#         previous.Bind(wx.EVT_BUTTON, lambda e: self.set_plane(self.plane - 1))
+#         self.plane_slider = wx.Slider(p, value=0, minValue=0, maxValue=max(self.nz - 1, 1),
+#                                       size=(220, -1))
+#         self.plane_slider.Bind(wx.EVT_SLIDER, lambda e: self.set_plane(self.plane_slider.GetValue()))
+#         following = wx.Button(p, label="Next \u25b6")
+#         following.Bind(wx.EVT_BUTTON, lambda e: self.set_plane(self.plane + 1))
+#         self.plane_text = wx.StaticText(p, -1, "", size=(260, -1))
+
+#         self.contour_slider = FloatSlider(p, id=-1, value=1, minval=0, maxval=3, res=0.05,
+#                                           size=(150, 25))
+#         self.contour_slider.Bind(wx.EVT_SLIDER, self.OnContour)
+
+#         self.peak_choice = wx.Choice(p, choices=[str(name) for name in self.result.names])
+#         self.peak_choice.SetSelection(0)
+#         self.peak_choice.Bind(wx.EVT_CHOICE,
+#                               lambda e: self.select_peak(self.peak_choice.GetSelection()))
+
+#         self.region_toggle = wx.ToggleButton(p, label="Select region to save")
+#         clear = wx.Button(p, label="Clear region")
+#         clear.Bind(wx.EVT_BUTTON, lambda e: self.on_region_selected(None))
+#         update = wx.Button(p, label="Use fitted positions in peaklist")
+#         update.Bind(wx.EVT_BUTTON, self.OnUpdatePeaklist)
+#         save = wx.Button(p, label="Save fits")
+#         save.Bind(wx.EVT_BUTTON, self.OnSave)
+
+#         for item in [previous, self.plane_slider, following, self.plane_text,
+#                      wx.StaticText(p, -1, "Contours x:"), self.contour_slider,
+#                      wx.StaticText(p, -1, "Peak:"), self.peak_choice,
+#                      self.region_toggle, clear, update, save]:
+#             controls.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+#         return controls
+
+#     # ----------------------------------------------------------- drawing ----
+
+#     def find_plane_text(self, plane):
+#         value = self.analysis.values[plane]
+#         if self.analysis.mode == RELAXATION:
+#             text = "delay = {:g} s".format(value)
+#         else:
+#             text = "\u03bd CPMG = {:g} Hz".format(value)
+#             if self.analysis.r2eff and plane in self.analysis.r2eff[0]["reference"]:
+#                 text += " (reference I0)"
+#         return "Plane {}/{}: {}".format(plane + 1, self.nz, text)
+
+#     def find_peaks_in_region(self, region):
+#         if region is None:
+#             return list(range(self.npk))
+#         xmin, xmax, ymin, ymax = region
+#         return [p for p in range(self.npk)
+#                 if xmin < self.result.shift1[p] < xmax and ymin < self.result.shift2[p] < ymax]
+
+#     def draw_contours(self, ax, plane, show_names=False, subset=None):
+#         """Data and fitted contours of one plane, with the fitted peak positions."""
+#         result = self.result
+#         start = self.contour_max / self.x_val
+#         levels = start * 1.2 ** np.arange(20)
+#         linewidth = getattr(self.bore.main_frame, "contour_linewidth", 0.5)
+#         data_colour = getattr(self.bore.main_frame, "cmap", "#e41a1c")
+#         with warnings.catch_warnings():
+#             warnings.simplefilter("ignore")
+#             ax.contour(self.Yg, self.Xg, result.data[plane], levels, colors=data_colour,
+#                        linewidths=linewidth)
+#             ax.contour(self.Yg, self.Xg, result.data[plane], -levels[::-1],
+#                        colors=getattr(self.bore.main_frame, "cmap_neg", "#377eb8"),
+#                        linewidths=linewidth)
+#             ax.contour(self.Yg, self.Xg, result.model[plane], levels, colors="grey",
+#                        linewidths=linewidth)
+#             ax.contour(self.Yg, self.Xg, result.model[plane], -levels[::-1], colors="grey",
+#                        linewidths=linewidth, linestyles="dashed")
+
+#         ax.scatter(result.initial_shift1, result.initial_shift2, s=12, marker="x",
+#                    c="grey", zorder=2)
+#         inside = set(self.find_peaks_in_region(self.save_region))
+#         colours = ["k" if (self.save_region is None or p in inside) else "darkgrey"
+#                    for p in range(self.npk)]
+#         points = ax.scatter(result.shift1, result.shift2, s=10, c=colours, zorder=3)
+
+#         if show_names:
+#             for p in (subset if subset is not None else range(self.npk)):
+#                 if np.isfinite(result.shift1[p]):
+#                     ax.annotate(str(result.names[p]), (result.shift1[p], result.shift2[p]),
+#                                 xytext=(4, 4), textcoords="offset points", fontsize=6)
+
+#         ax.legend([Line2D([0], [0], color=data_colour, lw=1.5),
+#                    Line2D([0], [0], color="grey", lw=1.5),
+#                    Line2D([0], [0], marker="x", color="grey", lw=0),
+#                    Line2D([0], [0], marker="o", color="k", lw=0)],
+#                   ["Data", "Global fit", "Initial position", "Fitted position"],
+#                   fontsize=7, loc="upper right")
+#         ax.set_xlabel(self.axis_labels[0])
+#         ax.set_ylabel(self.axis_labels[1])
+#         return points
+
+#     def draw_map(self):
+#         if self.map_drawn:
+#             xlim, ylim = self.ax_map.get_xlim(), self.ax_map.get_ylim()
+#         self.ax_map.clear()
+#         self.points = self.draw_contours(self.ax_map, self.plane)
+
+#         p = self.selected_peak
+#         self.ax_map.plot(self.result.shift1[p], self.result.shift2[p], "o", mfc="none",
+#                          mec="darkviolet", ms=12, mew=1.5, zorder=4)
+#         if self.save_region is not None:
+#             xmin, xmax, ymin, ymax = self.save_region
+#             self.ax_map.add_patch(patches.Rectangle((xmin, ymin), xmax - xmin, ymax - ymin,
+#                                                     lw=1, edgecolor="green", facecolor="none",
+#                                                     ls="--"))
+#         self.annotation = self.ax_map.annotate("", xy=(0, 0), xytext=(15, 15),
+#                                                textcoords="offset points",
+#                                                bbox=dict(boxstyle="round", fc="w"),
+#                                                arrowprops=dict(arrowstyle="->"))
+#         self.annotation.set_visible(False)
+#         self.ax_map.set_title(self.find_plane_text(self.plane), fontsize=10)
+
+#         if self.map_drawn:
+#             self.ax_map.set_xlim(xlim)
+#             self.ax_map.set_ylim(ylim)
+#         else:
+#             x, y = self.result.x_values, self.result.y_values
+#             self.ax_map.set_xlim((max(x), min(x)) if self.ppm_axes[0] else (min(x), max(x)))
+#             self.ax_map.set_ylim((max(y), min(y)) if self.ppm_axes[1] else (min(y), max(y)))
+#             self.map_drawn = True
+#         self.canvas_map.draw_idle()
+
+#     def draw_curves(self):
+#         self.fig_curves.clear()
+#         if self.analysis.mode == CPMG:
+#             ax_int = self.fig_curves.add_subplot(211)
+#             ax_r2 = self.fig_curves.add_subplot(212)
+#         else:
+#             ax_int, ax_r2 = self.fig_curves.add_subplot(111), None
+#         draw_peak_curves(self.analysis, self.selected_peak, ax_int, ax_r2,
+#                          current=self.plane, name=self.result.names[self.selected_peak],
+#                          pickable=True)
+#         try:
+#             self.fig_curves.tight_layout()
+#         except Exception:
+#             pass
+#         self.canvas_curves.draw_idle()
+
+#     def fill_grid(self):
+#         headers, rows = build_summary_table(self.result, self.analysis, self.hz_per_ppm,
+#                                             self.axis_labels, range(self.npk))
+#         self.grid.CreateGrid(len(rows), len(headers))
+#         for column, header in enumerate(headers):
+#             self.grid.SetColLabelValue(column, header)
+#         for row, values in enumerate(rows):
+#             for column, value in enumerate(values):
+#                 self.grid.SetCellValue(row, column, value)
+#                 self.grid.SetReadOnly(row, column, True)
+#         self.grid.AutoSizeColumns()
+
+#     # ------------------------------------------------------------ events ----
+
+#     def set_plane(self, plane):
+#         self.plane = int(np.clip(plane, 0, self.nz - 1))
+#         self.plane_slider.SetValue(self.plane)
+#         self.plane_text.SetLabel(self.find_plane_text(self.plane))
+#         self.draw_map()
+#         self.draw_curves()
+
+#     def select_peak(self, p):
+#         if p is None or p < 0 or p >= self.npk:
+#             return
+#         self.selected_peak = int(p)
+#         self.peak_choice.SetSelection(self.selected_peak)
+#         self.draw_map()
+#         self.draw_curves()
+
+#     def OnContour(self, event):
+#         self.x_val = 10 ** float(self.contour_slider.GetValue())
+#         self.draw_map()
+
+#     def OnGridSelect(self, event):
+#         self.select_peak(event.GetRow())
+#         event.Skip()
+
+#     def on_key(self, event):
+#         if event.key == "right":
+#             self.set_plane(self.plane + 1)
+#         elif event.key == "left":
+#             self.set_plane(self.plane - 1)
+
+#     def on_curve_pick(self, event):
+#         indexes = getattr(event.artist, "plane_indexes", None)
+#         if indexes is None or len(event.ind) == 0 or len(indexes) == 0:
+#             return
+#         self.set_plane(indexes[int(event.ind[0])])
+
+#     def on_map_press(self, event):
+#         if navigation_active(self.toolbar_map) or event.inaxes is not self.ax_map:
+#             return
+#         if self.region_toggle.GetValue():
+#             self.dragger.press(event)
+#             return
+#         contains, details = self.points.contains(event)
+#         if contains:
+#             self.select_peak(int(details["ind"][0]))
+
+#     def on_map_motion(self, event):
+#         if self.dragger.motion(event) or event.inaxes is not self.ax_map:
+#             return
+#         contains, details = self.points.contains(event)
+#         if contains:
+#             p = int(details["ind"][0])
+#             self.annotation.xy = (self.result.shift1[p], self.result.shift2[p])
+#             self.annotation.set_text(str(self.result.names[p]))
+#             self.annotation.set_visible(True)
+#             self.canvas_map.draw_idle()
+#         elif self.annotation.get_visible():
+#             self.annotation.set_visible(False)
+#             self.canvas_map.draw_idle()
+
+#     def on_map_release(self, event):
+#         self.dragger.release(event)
+
+#     def on_region_selected(self, region):
+#         self.save_region = region
+#         self.draw_map()
+
+#     def OnUpdatePeaklist(self, event):
+#         try:
+#             updated = self.bore.apply_fitted_positions(self.result)
+#         except RuntimeError:
+#             message(self, "The pseudo-3D window has been closed.")
+#             return
+#         message(self, "The positions of {} peaks in the pseudo-3D window have been "
+#                 "updated to the fitted positions.".format(updated))
+
+#     # -------------------------------------------------------------- save ----
+
+#     def OnSave(self, event):
+#         if self.save_region is None:
+#             if message(self, "No region has been selected. Save the fits of all {} "
+#                        "fitted peaks?".format(self.npk), style=wx.YES_NO) != wx.ID_YES:
+#                 return
+#         indexes = [p for p in self.find_peaks_in_region(self.save_region)
+#                    if np.isfinite(self.result.shift1[p])]
+#         if len(indexes) == 0:
+#             message(self, "There are no fitted peaks in the selected region.")
+#             return
+
+#         folder = os.path.join(os.getcwd(), "fits")
+#         if os.path.exists(os.path.join(folder, "summary.txt")):
+#             if message(self, "{} already holds saved fits. Overwrite them?".format(folder),
+#                        style=wx.YES_NO) != wx.ID_YES:
+#                 return
+
+#         try:
+#             with wx.BusyCursor():
+#                 self.save_fits(folder, indexes)
+#         except OSError as error:
+#             message(self, "The fits could not be saved ({}).".format(error))
+#             return
+#         message(self, "The fits of {} peaks have been saved in {}.".format(len(indexes), folder))
+
+#     def save_fits(self, folder, indexes):
+#         plots = os.path.join(folder, "plots")
+#         os.makedirs(plots, exist_ok=True)
+#         analysis, result = self.analysis, self.result
+
+#         header = [
+#             "# Pseudo-3D global fit, saved {}".format(datetime.datetime.now().isoformat(timespec="seconds")),
+#             "# Analysis: {}".format(analysis.mode),
+#             "# Values (one per plane): {}".format(", ".join("{:g}".format(v) for v in analysis.values)),
+#         ]
+#         if analysis.mode == CPMG:
+#             header.append("# T relax (s): {:g}. The first plane is the reference (I0).".format(analysis.t_relax))
+#         if self.save_region is not None:
+#             header.append("# Region: {} {:.4f}-{:.4f}, {} {:.4f}-{:.4f}".format(
+#                 self.axis_labels[0], self.save_region[0], self.save_region[1],
+#                 self.axis_labels[1], self.save_region[2], self.save_region[3]))
+#         header.append("# Linewidths are full widths at half maximum of the fitted Gaussians.")
+#         header.append("# Intensity errors come from the differences between planes with repeated "
+#                       "values ('duplicates') or, without repeats, from the fit residual.")
+
+#         headers, rows = build_summary_table(result, analysis, self.hz_per_ppm,
+#                                             self.axis_labels, indexes)
+#         with open(os.path.join(folder, "summary.txt"), "w") as file:
+#             file.write("\n".join(header) + "\n")
+#             file.write("\t".join(headers) + "\n")
+#             for row in rows:
+#                 file.write("\t".join(row) + "\n")
+
+#         with open(os.path.join(folder, "intensities.txt"), "w") as file:
+#             file.write("\n".join(header) + "\n")
+#             columns = ["Plane", "Value"]
+#             for p in indexes:
+#                 columns += [str(result.names[p]), str(result.names[p]) + "_error"]
+#             file.write("\t".join(columns) + "\n")
+#             for z in range(self.nz):
+#                 line = [str(z + 1), "{:g}".format(analysis.values[z])]
+#                 for p in indexes:
+#                     line += [format_number(analysis.intensities[p, z], 8),
+#                              format_number(analysis.errors[p, z], 6)]
+#                 file.write("\t".join(line) + "\n")
+
+#         if analysis.mode == CPMG:
+#             with open(os.path.join(folder, "r2eff.txt"), "w") as file:
+#                 file.write("\n".join(header) + "\n")
+#                 columns = ["Plane", "nu_CPMG (Hz)"]
+#                 for p in indexes:
+#                     columns += [str(result.names[p]) + "_R2eff", str(result.names[p]) + "_error"]
+#                 file.write("\t".join(columns) + "\n")
+#                 others = analysis.r2eff[indexes[0]]["indexes"]
+#                 for k, z in enumerate(others):
+#                     line = [str(z + 1), "{:g}".format(analysis.values[z])]
+#                     for p in indexes:
+#                         r2 = analysis.r2eff[p]
+#                         line += [format_number(r2["r2"][k], 6), format_number(r2["r2_err"][k], 6)]
+#                     file.write("\t".join(line) + "\n")
+
+#         for p in indexes:
+#             if analysis.mode == CPMG:
+#                 figure = Figure(figsize=(10, 4))
+#                 FigureCanvasAgg(figure)
+#                 ax_int, ax_r2 = figure.subplots(1, 2)
+#             else:
+#                 figure = Figure(figsize=(6, 4.5))
+#                 FigureCanvasAgg(figure)
+#                 ax_int, ax_r2 = figure.add_subplot(111), None
+#             draw_peak_curves(analysis, p, ax_int, ax_r2, name=result.names[p])
+#             figure.tight_layout()
+#             figure.savefig(os.path.join(plots, safe_file_name(result.names[p]) + ".png"), dpi=150)
+
+#         figure = Figure(figsize=(8, 7))
+#         FigureCanvasAgg(figure)
+#         ax = figure.add_subplot(111)
+#         self.draw_contours(ax, 0, show_names=True, subset=indexes)
+#         if self.save_region is not None:
+#             xmin, xmax, ymin, ymax = self.save_region
+#             ax.set_xlim((xmax, xmin) if self.ppm_axes[0] else (xmin, xmax))
+#             ax.set_ylim((ymax, ymin) if self.ppm_axes[1] else (ymin, ymax))
+#         else:
+#             ax.set_xlim(self.ax_map.get_xlim())
+#             ax.set_ylim(self.ax_map.get_ylim())
+#         ax.set_title("Plane 1: data and global fit")
+#         figure.tight_layout()
+#         figure.savefig(os.path.join(folder, "overview_plane1.png"), dpi=150)
