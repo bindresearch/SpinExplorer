@@ -47,6 +47,8 @@ REGION_MARGIN = 2.0
 
 RELAXATION = "Relaxation (exponential decay)"
 CPMG = "CPMG relaxation dispersion"
+HETNOE = "Heteronuclear NOE"
+ANALYSIS_MODES = [RELAXATION, CPMG, HETNOE]
 
 # Units which may follow a value in a delay list (e.g. a Bruker vdlist)
 VALUE_UNITS = {"": 1.0, "s": 1.0, "m": 1e-3, "ms": 1e-3, "u": 1e-6, "us": 1e-6}
@@ -884,24 +886,83 @@ def find_r2eff(values, intensities, errors, t_relax):
         "error_method": "error propagation",
     }
 
+def find_hetnoe(intensities, errors, ref, sat):
+    """
+    Heteronuclear NOE = I_sat / I_ref and fractional enhancement
+    (I_sat - I_ref) / I_ref of one peak, with propagated errors. The error is
+    written as sqrt(s_sat^2 + NOE^2 s_ref^2) / |I_ref| so that it stays finite
+    when I_sat is close to zero.
+    """
+    I = np.asarray(intensities, dtype=float)
+    e = np.asarray(errors, dtype=float)
+    I_ref, I_sat = float(I[ref]), float(I[sat])
+    e_ref, e_sat = float(e[ref]), float(e[sat])
+
+    if np.isfinite(I_ref) and I_ref != 0 and np.isfinite(I_sat):
+        noe = I_sat / I_ref
+        noe_err = np.sqrt(e_sat ** 2 + (noe * e_ref) ** 2) / abs(I_ref)
+    else:
+        noe, noe_err = np.nan, np.nan
+
+    return {
+        "I_ref": I_ref, "I_ref_err": e_ref, "I_sat": I_sat, "I_sat_err": e_sat,
+        "noe": noe, "noe_err": noe_err, "noe_ci": (np.nan, np.nan),
+        "enhancement": noe - 1.0, "enhancement_err": noe_err,
+        "enhancement_ci": (np.nan, np.nan),
+        "error_method": "error propagation", "bootstrap_used": 0, "noe_samples": None,
+    }
+
+
+def bootstrap_hetnoe(h, samples, rng):
+    """
+    Monte Carlo errors of the NOE: the reference and saturated intensities are
+    drawn from Gaussians with their errors. Draws where the reference changes
+    sign are left out. The enhancement is NOE - 1, so it has the same spread.
+    """
+    usable = (np.isfinite(h["noe"]) and np.isfinite(h["I_ref_err"])
+              and np.isfinite(h["I_sat_err"]) and h["I_ref_err"] > 0 and h["I_sat_err"] > 0)
+    if not usable:
+        return h
+
+    ref = h["I_ref"] + rng.standard_normal(samples) * h["I_ref_err"]
+    sat = h["I_sat"] + rng.standard_normal(samples) * h["I_sat_err"]
+    keep = ref * h["I_ref"] > 0
+    noes = sat[keep] / ref[keep]
+    noes = noes[np.isfinite(noes)]
+    if len(noes) < max(20, samples // 10):
+        return h
+
+    sd = float(np.std(noes, ddof=1))
+    ci = percentile_interval(noes)
+    h.update({
+        "noe_err": sd, "noe_ci": ci,
+        "enhancement_err": sd, "enhancement_ci": (ci[0] - 1.0, ci[1] - 1.0),
+        "error_method": "bootstrap (Monte Carlo)", "bootstrap_used": int(len(noes)),
+        "noe_samples": noes,
+    })
+    return h
+
 
 class PseudoDimensionAnalysis:
-    """Errors, exponential fits or R2,eff values for each fitted peak."""
+    """Errors and exponential fits, R2,eff values or hetNOEs for each fitted peak."""
 
     def __init__(self, mode, values, intensities, fit_errors, t_relax=None,
-                 plane_noise=None, bootstrap=None, counters=None, loop_duration=None):
+                 plane_noise=None, bootstrap=None, counters=None, loop_duration=None,
+                 ref_plane=None, sat_plane=None):
         """
         bootstrap is None (covariance / propagated errors) or a dictionary
         {"samples": int, "method": one of BOOTSTRAP_METHODS, "seed": int or None}.
+        ref_plane and sat_plane are the reference and saturated planes (hetNOE).
         """
         self.mode = mode
         self.values = np.asarray(values, dtype=float)
         self.intensities = np.asarray(intensities, dtype=float)
         self.t_relax = t_relax
         self.bootstrap = bootstrap
-        # Set when the delays were given as counter x loop duration
         self.counters = None if counters is None else np.asarray(counters, dtype=int)
         self.loop_duration = loop_duration
+        self.ref_plane = ref_plane
+        self.sat_plane = sat_plane
         self.groups = find_duplicate_groups(self.values)
 
         noise_usable = (
@@ -929,10 +990,15 @@ class PseudoDimensionAnalysis:
         if bootstrap is not None:
             rng = np.random.default_rng(bootstrap.get("seed"))
 
-        self.exp_fits, self.r2eff = [], []
+        self.exp_fits, self.r2eff, self.hetnoe = [], [], []
         for p in range(npk):
             absolute = self.error_source[p] == "duplicates"
-            if mode == RELAXATION:
+            if mode == HETNOE:
+                h = find_hetnoe(self.intensities[p], self.errors[p], ref_plane, sat_plane)
+                if bootstrap is not None:
+                    h = bootstrap_hetnoe(h, bootstrap["samples"], rng)
+                self.hetnoe.append(h)
+            elif mode == RELAXATION:
                 fit = fit_exponential(self.values, self.intensities[p], self.errors[p],
                                       absolute=absolute)
                 if bootstrap is not None:
@@ -958,6 +1024,51 @@ def value_axis_label(mode):
         return r"$\nu_{CPMG}$ (Hz)"
     return "Plane"
 
+def draw_hetnoe(analysis, p, ax, current=None, name="", pickable=False):
+    """The reference and saturated intensities of one peak, with its NOE."""
+    h = analysis.hetnoe[p]
+    ref, sat = analysis.ref_plane, analysis.sat_plane
+    x = np.array([0, 1])
+    y = np.array([h["I_ref"], h["I_sat"]])
+    e = np.array([h["I_ref_err"], h["I_sat_err"]])
+    e = np.where(np.isfinite(e), e, 0.0)
+
+    ax.bar(x, y, width=0.55, color=["tab:orange", "tab:blue"], alpha=0.4,
+           edgecolor="k", lw=0.8)
+    container = ax.errorbar(x, y, yerr=e, fmt="o", color="k", ms=5, capsize=4)
+    if pickable:
+        container.lines[0].set_picker(8)
+        container.lines[0].plane_indexes = [ref, sat]
+    if current in (ref, sat):
+        k = 0 if current == ref else 1
+        ax.plot(x[k], y[k], "o", mfc="none", mec="red", ms=13, mew=1.5)
+
+    text = ("NOE = " + format_with_error(h["noe"], h["noe_err"]) + "\n"
+            + r"$\varepsilon$ = " + format_with_error(h["enhancement"], h["enhancement_err"]))
+    if h["error_method"] != "error propagation":
+        text += "\nNOE {:g}% CI: [{}, {}]".format(
+            CONFIDENCE, format_number(h["noe_ci"][0]), format_number(h["noe_ci"][1]))
+        text += "\n{}, {} samples".format(h["error_method"], h["bootstrap_used"])
+    else:
+        text += "\nErrors: error propagation"
+    text += "\nIntensity errors: " + analysis.error_source[p]
+    ax.text(0.97, 0.97, text, transform=ax.transAxes, ha="right", va="top", fontsize=8,
+            bbox=dict(boxstyle="round", fc="w", alpha=0.85))
+
+    # Room above the bars for the text
+    low = min(0.0, np.nanmin(y - e))
+    high = max(0.0, np.nanmax(y + e))
+    span = (high - low) or 1.0
+    ax.set_ylim(low - 0.05 * span, high + 0.65 * span)
+
+    ax.axhline(0, color="grey", lw=0.5)
+    ax.set_xticks(x)
+    ax.set_xticklabels(["Reference\n(plane {})".format(ref + 1),
+                        "Saturation\n(plane {})".format(sat + 1)])
+    ax.set_xlim(-0.7, 1.7)
+    ax.set_ylabel("Intensity")
+    ax.set_title("Heteronuclear NOE - " + str(name), fontsize=10)
+
 
 def draw_peak_curves(analysis, p, ax_int, ax_r2=None, current=None, name="", pickable=False):
     """
@@ -969,6 +1080,10 @@ def draw_peak_curves(analysis, p, ax_int, ax_r2=None, current=None, name="", pic
     I = analysis.intensities[p]
     err = analysis.errors[p]
     box = dict(boxstyle="round", fc="w", alpha=0.85)
+
+    if analysis.mode == HETNOE:
+        draw_hetnoe(analysis, p, ax_int, current, name, pickable)
+        return
 
     if analysis.mode == RELAXATION:
         container = ax_int.errorbar(
@@ -1072,8 +1187,8 @@ def draw_peak_curves(analysis, p, ax_int, ax_r2=None, current=None, name="", pic
 
 def build_summary_table(result, analysis, hz_per_ppm, axis_labels, indexes):
     """Headers and rows (as text) describing the fitted peaks given."""
-    ci = "{:g}%".format(CONFIDENCE)
-    low, high = "{:g}%".format((100 - CONFIDENCE) / 2), "{:g}%".format(100 - (100 - CONFIDENCE) / 2)
+    low = "{:g}%".format((100 - CONFIDENCE) / 2)
+    high = "{:g}%".format(100 - (100 - CONFIDENCE) / 2)
     headers = [
         "Peak",
         find_axis_column_label(axis_labels[0], 1),
@@ -1086,6 +1201,12 @@ def build_summary_table(result, analysis, hz_per_ppm, axis_labels, indexes):
                     "T (s)", "T error (s)", "T " + low + " (s)", "T " + high + " (s)",
                     "R error covariance (1/s)", "Reduced chi2", "Rate errors from",
                     "Bootstrap samples used"]
+    elif analysis.mode == HETNOE:
+        headers += ["I ref", "I ref error", "I sat", "I sat error",
+                    "NOE", "NOE error", "NOE " + low, "NOE " + high,
+                    "Enhancement", "Enhancement error",
+                    "Enhancement " + low, "Enhancement " + high,
+                    "NOE errors from", "Bootstrap samples used"]
     else:
         headers += ["I0", "I0 error", "Mean R2eff (1/s)", "Min R2eff (1/s)",
                     "Max R2eff (1/s)", "R2eff errors from"]
@@ -1115,6 +1236,17 @@ def build_summary_table(result, analysis, hz_per_ppm, axis_labels, indexes):
                 format_number(fit["T_ci"][0], 6), format_number(fit["T_ci"][1], 6),
                 format_number(fit["R_err_cov"], 6), format_number(fit["chi2_reduced"], 6),
                 fit["error_method"], str(fit["bootstrap_used"]),
+            ]
+        elif analysis.mode == HETNOE:
+            h = analysis.hetnoe[p]
+            row += [
+                format_number(h["I_ref"], 6), format_number(h["I_ref_err"], 6),
+                format_number(h["I_sat"], 6), format_number(h["I_sat_err"], 6),
+                format_number(h["noe"], 6), format_number(h["noe_err"], 6),
+                format_number(h["noe_ci"][0], 6), format_number(h["noe_ci"][1], 6),
+                format_number(h["enhancement"], 6), format_number(h["enhancement_err"], 6),
+                format_number(h["enhancement_ci"][0], 6), format_number(h["enhancement_ci"][1], 6),
+                h["error_method"], str(h["bootstrap_used"]),
             ]
         else:
             r2 = analysis.r2eff[p]
@@ -1242,6 +1374,8 @@ class Pseudo3DFitBore(wx.Frame):
         self.sum_cache = (None, None)
         self.points = None
         self.result_windows = []
+        # Windows showing saved fits against residue number
+        self.residue_windows = []
 
         # The file the peaklist was loaded from or last saved as, and whether
         # it has been changed since
@@ -1438,30 +1572,6 @@ class Pseudo3DFitBore(wx.Frame):
         peaks.Add(row1, 0, wx.ALIGN_CENTER_HORIZONTAL)
         peaks.Add(row2, 0, wx.ALIGN_CENTER_HORIZONTAL)
 
-        # # Pseudo dimension
-        # box = wx.StaticBox(p, -1, "Pseudo dimension (one value per plane, in the order of the data)")
-        # pseudo = wx.StaticBoxSizer(box, wx.HORIZONTAL)
-        # self.mode_choice = wx.Choice(box, choices=[RELAXATION, CPMG])
-        # self.mode_choice.SetSelection(0)
-        # self.mode_choice.Bind(wx.EVT_CHOICE, self.OnModeChoice)
-        # self.values_label = wx.StaticText(box, -1, "Delays (s):")
-        # self.values_box = wx.TextCtrl(box, value="", size=(380, -1))
-        # self.values_box.SetToolTip(
-        #     "Relaxation: the delay of each plane (units s, ms or us may be added). "
-        #     "CPMG: the CPMG frequency (Hz) of each plane, the first plane being the "
-        #     "reference without the relaxation delay. Repeated values are used to "
-        #     "estimate the intensity errors."
-        # )
-        # self.values_box.Bind(wx.EVT_TEXT, self.OnValuesChanged)
-        # load_values = wx.Button(box, label="Load list...")
-        # load_values.Bind(wx.EVT_BUTTON, self.OnLoadValues)
-        # self.t_relax_label = wx.StaticText(box, -1, "T relax (s):")
-        # self.t_relax_box = wx.TextCtrl(box, value="0.04", size=(60, -1))
-        # self.values_info = wx.StaticText(box, -1, "")
-
-        # for item in [self.mode_choice, self.values_label, self.values_box, load_values,
-        #                      self.t_relax_label, self.t_relax_box, self.values_info]:
-        #             pseudo.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
 
         # Pseudo dimension
         box = wx.StaticBox(p, -1, "Pseudo dimension (one value per plane, in the order of the data)")
@@ -1469,7 +1579,7 @@ class Pseudo3DFitBore(wx.Frame):
         pseudo_row1 = wx.BoxSizer(wx.HORIZONTAL)
         pseudo_row2 = wx.BoxSizer(wx.HORIZONTAL)
 
-        self.mode_choice = wx.Choice(box, choices=[RELAXATION, CPMG])
+        self.mode_choice = wx.Choice(box, choices=ANALYSIS_MODES)
         self.mode_choice.SetSelection(0)
         self.mode_choice.Bind(wx.EVT_CHOICE, self.OnModeChoice)
 
@@ -1502,13 +1612,29 @@ class Pseudo3DFitBore(wx.Frame):
 
         self.t_relax_label = wx.StaticText(box, -1, "T relax (s):")
         self.t_relax_box = wx.TextCtrl(box, value="0.04", size=(60, -1))
+
+        # Heteronuclear NOE: which plane is the reference and which is saturated
+        self.noe_ref_label = wx.StaticText(box, -1, "Reference plane:")
+        self.noe_ref_choice = wx.Choice(box, choices=[])
+        self.noe_ref_choice.SetToolTip("The plane recorded without saturation (I_ref).")
+        self.noe_sat_label = wx.StaticText(box, -1, "Saturation plane:")
+        self.noe_sat_choice = wx.Choice(box, choices=[])
+        self.noe_sat_choice.SetToolTip("The plane recorded with saturation (I_sat).")
+        self.noe_swap_button = wx.Button(box, label="Swap")
+        self.noe_swap_button.Bind(wx.EVT_BUTTON, self.OnSwapNoePlanes)
+        for choice in [self.noe_ref_choice, self.noe_sat_choice]:
+            choice.Bind(wx.EVT_CHOICE, self.OnValuesChanged)
+
         self.values_info = wx.StaticText(box, -1, "")
 
         for item in [self.mode_choice, self.input_choice, self.values_label,
                      self.values_box, self.load_values_button]:
             pseudo_row1.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
         for item in [self.loop_label, self.loop_box, self.loop_units,
-                     self.t_relax_label, self.t_relax_box, self.values_info]:
+                     self.t_relax_label, self.t_relax_box,
+                     self.noe_ref_label, self.noe_ref_choice,
+                     self.noe_sat_label, self.noe_sat_choice, self.noe_swap_button,
+                     self.values_info]:
             pseudo_row2.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
         pseudo.Add(pseudo_row1, 0, wx.ALIGN_CENTER_HORIZONTAL)
         pseudo.Add(pseudo_row2, 0, wx.ALIGN_CENTER_HORIZONTAL)
@@ -1539,11 +1665,22 @@ class Pseudo3DFitBore(wx.Frame):
         self.bootstrap_seed_box.SetToolTip(
             "An integer makes the bootstrap reproducible. Leave blank for a random seed."
         )
+        
+        self.residue_folders_button = wx.Button(box, label="Plot fit folders vs residue...")
+        self.residue_folders_button.Bind(wx.EVT_BUTTON, self.OnResidueFromFolders)
+        self.residue_folders_button.SetToolTip(
+            "Plot saved fits (relaxation rates or hetNOEs) against residue number without "
+            "fitting again. Choose one or more fits folders, e.g. two conditions of the "
+            "same protein, and give each one a name."
+        )
+
         for item in [self.bootstrap_box, wx.StaticText(box, -1, "Samples:"),
                      self.bootstrap_samples_box, wx.StaticText(box, -1, "Method:"),
                      self.bootstrap_method_choice, wx.StaticText(box, -1, "Seed:"),
                      self.bootstrap_seed_box]:
             errors.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        errors.AddSpacer(20)
+        errors.Add(self.residue_folders_button, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
 
 
         for sizer in [display, peaks, pseudo, errors]:
@@ -1705,21 +1842,6 @@ class Pseudo3DFitBore(wx.Frame):
     def find_mode(self):
         return self.mode_choice.GetStringSelection()
 
-    # def read_values(self, quiet=True):
-    #     nz = self.find_plane_count()
-    #     try:
-    #         values = parse_value_list(self.values_box.GetValue())
-    #     except ValueError as error:
-    #         if not quiet:
-    #             message(self, "The list of values could not be read: {}.".format(error))
-    #         return None
-    #     if len(values) != nz:
-    #         if not quiet:
-    #             message(self, "{} values have been given but the data has {} planes. "
-    #                     "Please give one value per plane, in the order of the data."
-    #                     .format(len(values), nz))
-    #         return None
-    #     return values
 
     def find_input_type(self):
         """How the values are given. CPMG frequencies are always given directly."""
@@ -1748,11 +1870,20 @@ class Pseudo3DFitBore(wx.Frame):
 
     def read_pseudo_values(self, quiet=True):
         """
-        The value of each plane (delays in s or CPMG frequencies in Hz), with
-        the counters and loop duration when the delays were given that way, as
-        {"values", "counters", "loop_duration"}. None if anything is wrong.
+        The value of each plane (delays in s, CPMG frequencies in Hz, or plane
+        numbers for hetNOE), with the counters and loop duration when the delays
+        were given that way, and the reference/saturation planes for hetNOE.
+        None if anything is wrong.
         """
         nz = self.find_plane_count()
+
+        if self.find_mode() == HETNOE:
+            planes = self.read_noe_planes(quiet)
+            if planes is None:
+                return None
+            return {"values": np.arange(1, nz + 1, dtype=float), "counters": None,
+                    "loop_duration": None, "ref_plane": planes[0], "sat_plane": planes[1]}
+
         counter_mode = self.find_input_type() == COUNTER_INPUT
         try:
             entries = self.parse_list(self.values_box.GetValue())
@@ -1780,6 +1911,26 @@ class Pseudo3DFitBore(wx.Frame):
     def read_values(self, quiet=True):
         pseudo = self.read_pseudo_values(quiet)
         return None if pseudo is None else pseudo["values"]
+
+    def read_noe_planes(self, quiet=True):
+        """(reference plane, saturation plane) for hetNOE data, or None."""
+        nz = self.find_plane_count()
+        ref = self.noe_ref_choice.GetSelection()
+        sat = self.noe_sat_choice.GetSelection()
+        if nz < 2 or ref < 0 or sat < 0 or ref == sat:
+            if not quiet:
+                message(self, "A heteronuclear NOE needs a reference and a saturation "
+                        "plane, which must be different planes (the data has {} "
+                        "plane{}).".format(nz, "" if nz == 1 else "s"))
+            return None
+        return ref, sat
+
+    def OnSwapNoePlanes(self, event):
+        ref = self.noe_ref_choice.GetSelection()
+        sat = self.noe_sat_choice.GetSelection()
+        self.noe_ref_choice.SetSelection(sat)
+        self.noe_sat_choice.SetSelection(ref)
+        self.OnValuesChanged(None)
 
     def read_t_relax(self):
         try:
@@ -1842,6 +1993,12 @@ class Pseudo3DFitBore(wx.Frame):
             self.view_choice.SetItems(["Sum of all planes"] +
                                       ["Plane {}".format(i + 1) for i in range(nz)])
             self.view_choice.SetSelection(1)
+        if self.noe_ref_choice.GetCount() != nz:
+            items = ["Plane {}".format(i + 1) for i in range(nz)]
+            self.noe_ref_choice.SetItems(items)
+            self.noe_sat_choice.SetItems(items)
+            self.noe_ref_choice.SetSelection(0)
+            self.noe_sat_choice.SetSelection(1 if nz > 1 else 0)
         try:
             z_name = self.main_frame.z_label.GetLabel()
         except (AttributeError, RuntimeError):
@@ -1949,61 +2106,29 @@ class Pseudo3DFitBore(wx.Frame):
         self.x_val = 10 ** float(self.contour_slider.GetValue())
         self.draw_plane()
 
-    # def OnModeChoice(self, event):
-    #     cpmg = self.find_mode() == CPMG
-    #     self.values_label.SetLabel("CPMG frequencies (Hz):" if cpmg else "Delays (s):")
-    #     self.t_relax_label.Enable(cpmg)
-    #     self.t_relax_box.Enable(cpmg)
-    #     self.panel_bore.Layout()
-    #     if event is not None:
-    #         self.draw_trace()
-
-    # def OnValuesChanged(self, event):
-    #     nz = self.find_plane_count()
-    #     try:
-    #         values = parse_value_list(self.values_box.GetValue())
-    #         count = len(values)
-    #         repeats = len(find_duplicate_groups(values)) if count == nz else 0
-    #         text = "{} of {} values".format(count, nz)
-    #         if count == nz:
-    #             text += ", {} repeated value{}".format(repeats, "" if repeats == 1 else "s")
-    #         colour = wx.Colour(0, 120, 0) if count == nz else wx.Colour(180, 0, 0)
-    #     except ValueError:
-    #         text, colour = "The list cannot be read", wx.Colour(180, 0, 0)
-    #     self.values_info.SetLabel(text)
-    #     self.values_info.SetForegroundColour(colour)
-    #     self.panel_bore.Layout()
-    #     if event is not None and hasattr(self, "ax_trace"):
-    #         self.draw_trace()
-
-    # def OnLoadValues(self, event):
-    #     dlg = wx.FileDialog(self, "Select the list of delays / CPMG frequencies",
-    #                         style=wx.FD_OPEN)
-    #     dlg.SetDirectory(os.getcwd())
-    #     if dlg.ShowModal() != wx.ID_OK:
-    #         dlg.Destroy()
-    #         return
-    #     path = dlg.GetPath()
-    #     dlg.Destroy()
-    #     try:
-    #         with open(path) as file:
-    #             values = parse_value_list(file.read())
-    #     except (OSError, ValueError) as error:
-    #         message(self, "The list could not be read ({}).".format(error))
-    #         return
-    #     self.values_box.SetValue(", ".join("{:g}".format(v) for v in values))
 
     def OnModeChoice(self, event):
-        relaxation = self.find_mode() == RELAXATION
+        mode = self.find_mode()
+        relaxation = mode == RELAXATION
+        hetnoe = mode == HETNOE
         counter_mode = self.find_input_type() == COUNTER_INPUT
 
         self.input_choice.Enable(relaxation)
+        for item in [self.values_label, self.values_box, self.load_values_button]:
+            item.Enable(not hetnoe)
         for item in [self.loop_label, self.loop_box, self.loop_units]:
             item.Enable(relaxation and counter_mode)
-        self.t_relax_label.Enable(not relaxation)
-        self.t_relax_box.Enable(not relaxation)
+        self.t_relax_label.Enable(mode == CPMG)
+        self.t_relax_box.Enable(mode == CPMG)
+        for item in [self.noe_ref_label, self.noe_ref_choice, self.noe_sat_label,
+                     self.noe_sat_choice, self.noe_swap_button]:
+            item.Enable(hetnoe)
 
-        if not relaxation:
+        if hetnoe:
+            self.values_label.SetLabel("Values:")
+            self.values_box.SetToolTip("Not used for heteronuclear NOE data, choose the "
+                                       "reference and saturation planes instead.")
+        elif mode == CPMG:
             self.values_label.SetLabel("CPMG frequencies (Hz):")
             self.values_box.SetToolTip(
                 "The CPMG frequency (Hz) of each plane, the first plane being the "
@@ -2028,6 +2153,23 @@ class Pseudo3DFitBore(wx.Frame):
             self.draw_trace()
 
     def OnValuesChanged(self, event):
+        if self.find_mode() == HETNOE:
+            planes = self.read_noe_planes(quiet=True)
+            if planes is None:
+                ok = False
+                text = ("Choose two different planes" if self.find_plane_count() >= 2
+                        else "A hetNOE needs at least 2 planes")
+            else:
+                ok = True
+                text = "NOE = I(plane {}) / I(plane {})".format(planes[1] + 1, planes[0] + 1)
+            self.values_info.SetLabel(text)
+            self.values_info.SetToolTip("")
+            self.values_info.SetForegroundColour(
+                wx.Colour(0, 120, 0) if ok else wx.Colour(180, 0, 0))
+            self.panel_bore.Layout()
+            if event is not None and hasattr(self, "ax_trace"):
+                self.draw_trace()
+            return
         nz = self.find_plane_count()
         counter_mode = self.find_input_type() == COUNTER_INPUT
         tooltip = ""
@@ -2432,19 +2574,26 @@ class Pseudo3DFitBore(wx.Frame):
         nz = self.find_plane_count()
         if nz == 1:
             return 0
+        mode = self.find_mode()
         values = self.read_values(quiet=True)
-        unit = "s" if self.find_mode() == RELAXATION else "Hz"
+        planes = self.read_noe_planes(quiet=True) if mode == HETNOE else None
         choices = []
         for z in range(nz):
             text = "Plane {}".format(z + 1)
-            if values is not None:
-                text += " ({:g} {})".format(values[z], unit)
+            if planes is not None:
+                if z == planes[0]:
+                    text += " (reference)"
+                elif z == planes[1]:
+                    text += " (saturation)"
+            elif values is not None and mode != HETNOE:
+                text += " ({:g} {})".format(values[z], "s" if mode == RELAXATION else "Hz")
             choices.append(text)
 
         dlg = wx.SingleChoiceDialog(
             self, "Which plane should the intensities in the peaklist be read from?",
             "Peaklist intensities", choices)
-        dlg.SetSelection(max(self.view_choice.GetSelection() - 1, 0))
+        default = planes[0] if planes is not None else max(self.view_choice.GetSelection() - 1, 0)
+        dlg.SetSelection(default)
         plane = dlg.GetSelection() if dlg.ShowModal() == wx.ID_OK else None
         dlg.Destroy()
         return plane
@@ -2589,26 +2738,30 @@ class Pseudo3DFitBore(wx.Frame):
             message(self, "The fit failed for the following peaks, which are left out: "
                     + names)
 
-        # analysis = PseudoDimensionAnalysis(mode, values, result.intensities,
-        #                                    result.fit_errors, t_relax, result.plane_noise)
-
-        # with wx.BusyCursor():
-        #     analysis = PseudoDimensionAnalysis(mode, values, result.intensities,
-        #                                        result.fit_errors, t_relax,
-        #                                        result.plane_noise, bootstrap)
-
         with wx.BusyCursor():
             analysis = PseudoDimensionAnalysis(mode, values, result.intensities,
                                                result.fit_errors, t_relax,
                                                result.plane_noise, bootstrap,
                                                counters=pseudo["counters"],
-                                               loop_duration=pseudo["loop_duration"])
+                                               loop_duration=pseudo["loop_duration"],
+                                               ref_plane=pseudo.get("ref_plane"),
+                                               sat_plane=pseudo.get("sat_plane"))
 
         window = Pseudo3DFitWindow(
             self, result, analysis, self.find_hz_per_ppm(), self.find_axis_labels(),
             (getattr(self.main_frame, "ppm_axis_0", True), getattr(self.main_frame, "ppm_axis_1", True)),
         )
         self.result_windows.append(window)
+
+    def OnResidueFromFolders(self, event):
+        """Plot saved fit folders against residue number, without fitting."""
+        dlg = FitFolderDialog(self)
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        datasets = list(dlg.datasets)
+        dlg.Destroy()
+        self.residue_windows.append(ResiduePlotWindow(self, datasets))
 
 
 # --------------------------------------------------------------------------- #
@@ -2652,6 +2805,8 @@ class Pseudo3DFitWindow(wx.Frame):
         self.map_drawn = False
         self.Xg, self.Yg = np.meshgrid(result.y_values, result.x_values)
         self.contour_max = np.max(np.abs(result.data)) if result.data.size else 1.0
+        # Windows showing the results against residue number
+        self.residue_windows = []
 
         self.panel_fit = wx.Panel(self, -1)
         self.main_fit_sizer = wx.BoxSizer(wx.VERTICAL)
@@ -2798,7 +2953,7 @@ class Pseudo3DFitWindow(wx.Frame):
         self.plane_slider.Bind(wx.EVT_SLIDER, lambda e: self.set_plane(self.plane_slider.GetValue()))
         following = wx.Button(p, label="Next \u25b6")
         following.Bind(wx.EVT_BUTTON, lambda e: self.set_plane(self.plane + 1))
-        self.plane_text = wx.StaticText(p, -1, "", size=(280, -1))
+        self.plane_text = wx.StaticText(p, -1, "", size=(340, -1))
         self.contour_slider = FloatSlider(p, id=-1, value=1, minval=0, maxval=3, res=0.05,
                                           size=(150, 25))
         self.contour_slider.Bind(wx.EVT_SLIDER, self.OnContour)
@@ -2818,8 +2973,15 @@ class Pseudo3DFitWindow(wx.Frame):
         update.Bind(wx.EVT_BUTTON, self.OnUpdatePeaklist)
         save = wx.Button(p, label="Save fits (png, pdf, svg)")
         save.Bind(wx.EVT_BUTTON, self.OnSave)
+        self.residue_button = wx.Button(p, label="Plot vs residue")
+        self.residue_button.Bind(wx.EVT_BUTTON, self.OnResiduePlot)
+        self.residue_button.Enable(self.analysis.mode in (RELAXATION, HETNOE))
+        self.residue_button.SetToolTip(
+            "Show the relaxation rates (or hetNOEs) against residue number, hide "
+            "residues, show minor states and overlay fit folders from other conditions."
+        )
         for item in [wx.StaticText(p, -1, "Peak:"), self.peak_choice,
-                     self.region_toggle, clear, update, save]:
+                     self.region_toggle, clear, update, save, self.residue_button]:
             row2.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
 
         controls.Add(row1, 0, wx.ALIGN_CENTER_HORIZONTAL)
@@ -2828,28 +2990,25 @@ class Pseudo3DFitWindow(wx.Frame):
 
     # ----------------------------------------------------------- drawing ----
 
-    # def find_plane_text(self, plane):
-    #     value = self.analysis.values[plane]
-    #     if self.analysis.mode == RELAXATION:
-    #         text = "delay = {:g} s".format(value)
-    #     else:
-    #         text = "\u03bd CPMG = {:g} Hz".format(value)
-    #         if self.analysis.r2eff and plane in self.analysis.r2eff[0]["reference"]:
-    #             text += " (reference I0)"
-    #     return "Plane {}/{}: {}".format(plane + 1, self.nz, text)
-
     def find_plane_text(self, plane):
-        value = self.analysis.values[plane]
-        if self.analysis.mode == RELAXATION:
-            if self.analysis.counters is not None:
+        analysis = self.analysis
+        value = analysis.values[plane]
+        if analysis.mode == RELAXATION:
+            if analysis.counters is not None:
                 text = "counter {} \u00d7 {:g} ms = {:g} s".format(
-                    int(self.analysis.counters[plane]),
-                    self.analysis.loop_duration * 1e3, value)
+                    int(analysis.counters[plane]), analysis.loop_duration * 1e3, value)
             else:
                 text = "delay = {:g} s".format(value)
+        elif analysis.mode == HETNOE:
+            if plane == analysis.ref_plane:
+                text = "reference (no saturation)"
+            elif plane == analysis.sat_plane:
+                text = "saturation"
+            else:
+                text = "not used in the NOE"
         else:
             text = "\u03bd CPMG = {:g} Hz".format(value)
-            if self.analysis.r2eff and plane in self.analysis.r2eff[0]["reference"]:
+            if analysis.r2eff and plane in analysis.r2eff[0]["reference"]:
                 text += " (reference I0)"
         return "Plane {}/{}: {}".format(plane + 1, self.nz, text)
 
@@ -3072,6 +3231,21 @@ class Pseudo3DFitWindow(wx.Frame):
                 "have been updated to the fitted values. Use Save Peaklist As (Cmd/Ctrl+S) "
                 "in that window to keep them in a peaklist file.".format(updated))
 
+    def OnResiduePlot(self, event):
+        indexes = [p for p in range(self.npk) if np.isfinite(self.result.shift1[p])]
+        headers, rows = build_summary_table(self.result, self.analysis, self.hz_per_ppm,
+                                            self.axis_labels, indexes)
+        samples = {str(self.result.names[p]): find_analysis_samples(self.analysis, p)
+                   for p in indexes}
+        dataset = ResidueDataset("Current fit", headers, rows, samples,
+                                 source="this fit (not saved)")
+        if len(dataset.entries) == 0:
+            message(self, "None of the fitted peaks have names starting with a residue "
+                    "number and type (e.g. 2QH-N or Q2H-N), so they cannot be plotted "
+                    "against residue number.")
+            return
+        self.residue_windows.append(ResiduePlotWindow(self, dataset))
+
     # -------------------------------------------------------------- save ----
 
     def OnSave(self, event):
@@ -3117,6 +3291,10 @@ class Pseudo3DFitWindow(wx.Frame):
                 ", ".join(str(int(c)) for c in analysis.counters)))
         if analysis.mode == CPMG:
             header.append("# T relax (s): {:g}. The first plane is the reference (I0).".format(analysis.t_relax))
+        if analysis.mode == HETNOE:
+            header.append("# Reference plane: {}, saturation plane: {}. NOE = I_sat/I_ref, "
+                          "enhancement = (I_sat - I_ref)/I_ref.".format(
+                              analysis.ref_plane + 1, analysis.sat_plane + 1))
         if self.save_region is not None:
             header.append("# Region: {} {:.4f}-{:.4f}, {} {:.4f}-{:.4f}".format(
                 self.axis_labels[0], self.save_region[0], self.save_region[1],
@@ -3124,10 +3302,17 @@ class Pseudo3DFitWindow(wx.Frame):
         header.append("# Linewidths are full widths at half maximum of the fitted Gaussians.")
         header.append("# Intensity errors come from the differences between planes with repeated "
                       "values ('duplicates'), or without repeats from the RMS noise of each plane "
-                      "('spectral noise'), in which case the parameter errors are scaled by the "
-                      "reduced chi2 of the exponential fit.")
+                      "('spectral noise').")
 
-        if analysis.bootstrap is not None:
+        if analysis.mode == HETNOE:
+            if analysis.bootstrap is not None:
+                header.append("# NOE errors: Monte Carlo with {} samples, seed {}; intervals are "
+                              "{:g}% percentile intervals.".format(
+                                  analysis.bootstrap["samples"], analysis.bootstrap["seed"],
+                                  CONFIDENCE))
+            else:
+                header.append("# NOE errors: error propagation.")
+        elif analysis.bootstrap is not None:
             header.append(
                 "# Rate errors: bootstrap with {} samples, method '{}', seed {}. Errors are "
                 "standard deviations of the bootstrap distributions; intervals are {:g}% "
@@ -3151,7 +3336,8 @@ class Pseudo3DFitWindow(wx.Frame):
             columns = ["Plane"]
             if analysis.counters is not None:
                 columns.append("Counter")
-            columns.append("Delay (s)" if analysis.mode == RELAXATION else "nu_CPMG (Hz)")
+            columns.append({RELAXATION: "Delay (s)", CPMG: "nu_CPMG (Hz)",
+                            HETNOE: "Role"}[analysis.mode])
             for p in indexes:
                 columns += [str(result.names[p]), str(result.names[p]) + "_error"]
             file.write("\t".join(columns) + "\n")
@@ -3159,7 +3345,11 @@ class Pseudo3DFitWindow(wx.Frame):
                 line = [str(z + 1)]
                 if analysis.counters is not None:
                     line.append(str(int(analysis.counters[z])))
-                line.append("{:g}".format(analysis.values[z]))
+                if analysis.mode == HETNOE:
+                    line.append("reference" if z == analysis.ref_plane else
+                                "saturation" if z == analysis.sat_plane else "unused")
+                else:
+                    line.append("{:g}".format(analysis.values[z]))
                 for p in indexes:
                     line += [format_number(analysis.intensities[p, z], 8),
                              format_number(analysis.errors[p, z], 6)]
@@ -3182,19 +3372,26 @@ class Pseudo3DFitWindow(wx.Frame):
                                  format_number(r2["r2_low"][k], 6), format_number(r2["r2_high"][k], 6)]
                     file.write("\t".join(line) + "\n")
 
-        if analysis.mode == RELAXATION and analysis.bootstrap is not None:
+        # Bootstrap samples, so that comparisons can use them later
+        if analysis.bootstrap is not None and analysis.mode in (RELAXATION, HETNOE):
             samples_folder = os.path.join(folder, "bootstrap")
             os.makedirs(samples_folder, exist_ok=True)
             for p in indexes:
-                fit = analysis.exp_fits[p]
-                if fit.get("R_samples") is None:
-                    continue
-                np.savetxt(
-                    os.path.join(samples_folder, safe_file_name(result.names[p]) + ".txt"),
-                    np.column_stack([fit["I0_samples"], fit["R_samples"]]),
-                    header="Bootstrap samples ({})\nI0\tR (1/s)".format(fit["error_method"]),
-                    delimiter="\t",
-                )
+                path = os.path.join(samples_folder, safe_file_name(result.names[p]) + ".txt")
+                if analysis.mode == RELAXATION:
+                    fit = analysis.exp_fits[p]
+                    if fit.get("R_samples") is None:
+                        continue
+                    np.savetxt(path, np.column_stack([fit["I0_samples"], fit["R_samples"]]),
+                               header="Bootstrap samples ({})\nI0\tR (1/s)".format(fit["error_method"]),
+                               delimiter="\t")
+                else:
+                    h = analysis.hetnoe[p]
+                    if h.get("noe_samples") is None:
+                        continue
+                    np.savetxt(path, np.column_stack([h["noe_samples"], h["noe_samples"] - 1.0]),
+                               header="Bootstrap samples ({})\nNOE\tEnhancement".format(h["error_method"]),
+                               delimiter="\t")
 
         # One plot per peak, in each format
         for p in indexes:
@@ -3214,7 +3411,8 @@ class Pseudo3DFitWindow(wx.Frame):
         figure = Figure(figsize=(8, 7))
         FigureCanvasAgg(figure)
         ax = figure.add_subplot(111)
-        self.draw_contours(ax, 0, show_names=True, subset=indexes)
+        overview_plane = analysis.ref_plane if analysis.mode == HETNOE else 0
+        self.draw_contours(ax, overview_plane, show_names=True, subset=indexes)
         if self.save_region is not None:
             xmin, xmax, ymin, ymax = self.save_region
             ax.set_xlim((xmax, xmin) if self.ppm_axes[0] else (xmin, xmax))
@@ -3222,994 +3420,1239 @@ class Pseudo3DFitWindow(wx.Frame):
         else:
             ax.set_xlim(self.ax_map.get_xlim())
             ax.set_ylim(self.ax_map.get_ylim())
-        ax.set_title("Plane 1: data and global fit")
+        ax.set_title("Plane {}: data and global fit".format(overview_plane + 1))
         figure.tight_layout()
         for extension in PLOT_FORMATS:
-            figure.savefig(os.path.join(folder, "overview_plane1." + extension), dpi=150)
-
-# class Pseudo3DFitBore(wx.Frame):
-#     """
-#     Shows a plane (or the sum of the planes) of a pseudo-3D with the intensity
-#     through the pseudo dimension at the clicked position. 2D peaks can be read
-#     in or picked, and fitted globally through all planes.
-
-#     The pseudo dimension is the Z dimension of the 3D window, so the data
-#     orientation there should have the pseudo dimension as Z.
-#     """
-
-#     def __init__(self, title, parent):
-#         self.main_frame = parent
-#         displays = [wx.Display(i) for i in range(wx.Display.GetCount())]
-#         index = max(wx.Display.GetFromWindow(parent), 0)
-#         size = displays[index].GetGeometry().GetSize()
-#         wx.Frame.__init__(self, parent=parent, title=title,
-#                           size=(int(0.9 * size[0]), int(0.85 * size[1])))
-
-#         self.panel = wx.Panel(self, -1)
-#         self.main_sizer = wx.BoxSizer(wx.VERTICAL)
-#         self.panel.SetSizer(self.main_sizer)
-
-#         self.fig = Figure()
-#         self.canvas = FigCanvas(self.panel, -1, self.fig)
-#         self.toolbar = NavigationToolbar(self.canvas)
-#         self.main_sizer.Add(self.canvas, 10, wx.EXPAND)
-#         self.main_sizer.Add(self.toolbar, 0, wx.EXPAND)
-
-#         self.peaks = {"peak_name": [], "shift1": [], "shift2": []}
-#         self.peaklist_file = ""
-#         self.selected_region = None
-#         self.selected_indexes = []
-#         self.cross_position = None
-#         self.x_val = 10.0
-#         self.sum_cache = (None, None)
-#         self.points = None
-#         self.result_windows = []
-
-#         self.make_controls()
-
-#         self.ax, self.ax_trace = self.fig.subplots(1, 2, gridspec_kw={"width_ratios": [3, 1.4]})
-#         self.dragger = RegionDragger(lambda: self.ax, self.canvas, self.on_region_selected)
-#         self.canvas.mpl_connect("button_press_event", self.on_press)
-#         self.canvas.mpl_connect("motion_notify_event", self.on_motion)
-#         self.canvas.mpl_connect("button_release_event", self.on_release)
-
-#         self.draw_plane(reset_limits=True)
-#         self.draw_trace()
-#         self.Show()
-
-#     # ------------------------------------------------------------ controls --
-
-#     def make_controls(self):
-#         p = self.panel
-
-#         # Display
-#         box = wx.StaticBox(p, -1, "Display")
-#         display = wx.StaticBoxSizer(box, wx.HORIZONTAL)
-#         self.dimension_text = wx.StaticText(box, -1, "")
-#         self.view_choice = wx.Choice(box, choices=[])
-#         self.view_choice.Bind(wx.EVT_CHOICE, lambda e: self.draw_plane())
-#         self.contour_slider = FloatSlider(box, id=-1, value=1, minval=0, maxval=3,
-#                                           res=0.05, size=(200, 25))
-#         self.contour_slider.Bind(wx.EVT_SLIDER, self.OnContour)
-#         refresh = wx.Button(box, label="Refresh from 3D window")
-#         refresh.Bind(wx.EVT_BUTTON, lambda e: self.refresh())
-#         for item in [wx.StaticText(box, -1, "Show:"), self.view_choice,
-#                      wx.StaticText(box, -1, "Contour start = max/x:"),
-#                      self.contour_slider, refresh, self.dimension_text]:
-#             display.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
-
-#         # Peaks
-#         box = wx.StaticBox(p, -1, "2D peaks")
-#         peaks = wx.StaticBoxSizer(box, wx.HORIZONTAL)
-#         load = wx.Button(box, label="Load 2D peaklist")
-#         load.Bind(wx.EVT_BUTTON, self.OnLoadPeaklist)
-#         self.peaklist_text = wx.StaticText(box, -1, "No peaks")
-#         self.threshold_box = wx.TextCtrl(box, value="10.0", size=(50, -1))
-#         pick = wx.Button(box, label="Pick peaks on shown plane")
-#         pick.Bind(wx.EVT_BUTTON, self.OnPickPeaks)
-#         self.region_toggle = wx.ToggleButton(box, label="Select region (drag)")
-#         self.region_toggle.Bind(wx.EVT_TOGGLEBUTTON, self.OnRegionToggle)
-#         fit_region = wx.Button(box, label="Fit peaks in region")
-#         fit_region.Bind(wx.EVT_BUTTON, lambda e: self.run_fit(selected_only=True))
-#         fit_all = wx.Button(box, label="Fit all peaks")
-#         fit_all.Bind(wx.EVT_BUTTON, lambda e: self.run_fit(selected_only=False))
-#         for item in [load, self.peaklist_text, wx.StaticText(box, -1, "Threshold (%):"),
-#                      self.threshold_box, pick, self.region_toggle, fit_region, fit_all]:
-#             peaks.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
-
-#         # Pseudo dimension
-#         box = wx.StaticBox(p, -1, "Pseudo dimension (one value per plane, in the order of the data)")
-#         pseudo = wx.StaticBoxSizer(box, wx.HORIZONTAL)
-#         self.mode_choice = wx.Choice(box, choices=[RELAXATION, CPMG])
-#         self.mode_choice.SetSelection(0)
-#         self.mode_choice.Bind(wx.EVT_CHOICE, self.OnModeChoice)
-#         self.values_label = wx.StaticText(box, -1, "Delays (s):")
-#         self.values_box = wx.TextCtrl(box, value="", size=(380, -1))
-#         self.values_box.SetToolTip(
-#             "Relaxation: the delay of each plane (units s, ms or us may be added). "
-#             "CPMG: the CPMG frequency (Hz) of each plane, the first plane being the "
-#             "reference without the relaxation delay. Repeated values are used to "
-#             "estimate the intensity errors."
-#         )
-#         self.values_box.Bind(wx.EVT_TEXT, self.OnValuesChanged)
-#         load_values = wx.Button(box, label="Load list...")
-#         load_values.Bind(wx.EVT_BUTTON, self.OnLoadValues)
-#         self.t_relax_label = wx.StaticText(box, -1, "T relax (s):")
-#         self.t_relax_box = wx.TextCtrl(box, value="0.04", size=(60, -1))
-#         self.values_info = wx.StaticText(box, -1, "")
-#         for item in [self.mode_choice, self.values_label, self.values_box, load_values,
-#                      self.t_relax_label, self.t_relax_box, self.values_info]:
-#             pseudo.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
-
-#         for sizer in [display, peaks, pseudo]:
-#             self.main_sizer.Add(sizer, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.ALL, 3)
-
-#         self.OnModeChoice(None)
-
-#     # -------------------------------------------------------------- data ----
-
-#     def find_data(self):
-#         return self.main_frame.nmrdata.data
-
-#     def find_axes(self):
-#         data = self.find_data()
-#         x = np.asarray(getattr(self.main_frame, "new_x_ppms", self.main_frame.ppms_0), float)
-#         y = np.asarray(getattr(self.main_frame, "new_y_ppms", self.main_frame.ppms_1), float)
-#         if len(x) != data.shape[1] or len(y) != data.shape[2]:
-#             x = np.asarray(self.main_frame.ppms_0, float)
-#             y = np.asarray(self.main_frame.ppms_1, float)
-#         return x, y
-
-#     def find_axis_labels(self):
-#         try:
-#             return [self.main_frame.ax.get_xlabel(), self.main_frame.ax.get_ylabel()]
-#         except (AttributeError, RuntimeError):
-#             return ["", ""]
-
-#     def find_plane_count(self):
-#         return self.find_data().shape[0]
-
-#     def find_shown_plane(self):
-#         """The 2D data which is drawn: the sum of all planes or one plane."""
-#         data = self.find_data()
-#         selection = self.view_choice.GetSelection()
-#         if selection <= 0:
-#             key = (id(data), data.shape)
-#             if self.sum_cache[0] != key:
-#                 self.sum_cache = (key, np.real(data).sum(axis=0))
-#             return self.sum_cache[1]
-#         return np.real(data[selection - 1])
-
-#     def find_mode(self):
-#         return self.mode_choice.GetStringSelection()
-
-#     def read_values(self, quiet=True):
-#         nz = self.find_plane_count()
-#         try:
-#             values = parse_value_list(self.values_box.GetValue())
-#         except ValueError as error:
-#             if not quiet:
-#                 message(self, "The list of values could not be read: {}.".format(error))
-#             return None
-#         if len(values) != nz:
-#             if not quiet:
-#                 message(self, "{} values have been given but the data has {} planes. "
-#                         "Please give one value per plane, in the order of the data."
-#                         .format(len(values), nz))
-#             return None
-#         return values
-
-#     def read_t_relax(self):
-#         try:
-#             t = float(self.t_relax_box.GetValue())
-#             if t > 0:
-#                 return t
-#         except ValueError:
-#             pass
-#         message(self, "The relaxation time T relax must be a number greater than zero (in s).")
-#         return None
-
-#     def find_hz_per_ppm(self):
-#         out = []
-#         for name, flag in [("uc0", "ppm_axis_0"), ("uc1", "ppm_axis_1")]:
-#             uc = getattr(self.main_frame, name, None)
-#             if uc is None or getattr(self.main_frame, flag, True) == False:
-#                 out.append(None)
-#                 continue
-#             try:
-#                 ppm = uc.ppm(1) - uc.ppm(0)
-#                 hz = uc.hz(1) - uc.hz(0)
-#                 out.append(abs(hz / ppm) if ppm != 0 else None)
-#             except Exception:
-#                 out.append(None)
-#         return out
-
-#     # ----------------------------------------------------------- drawing ----
-
-#     def refresh(self):
-#         self.sum_cache = (None, None)
-#         self.draw_plane(reset_limits=True)
-#         self.draw_trace()
-
-#     def update_view_choice(self):
-#         nz = self.find_plane_count()
-#         if self.view_choice.GetCount() != nz + 1:
-#             self.view_choice.SetItems(["Sum of all planes"] +
-#                                       ["Plane {}".format(i + 1) for i in range(nz)])
-#             self.view_choice.SetSelection(1)
-#         try:
-#             z_name = self.main_frame.z_label.GetLabel()
-#         except (AttributeError, RuntimeError):
-#             z_name = "Z"
-#         self.dimension_text.SetLabel("Pseudo dimension: {} ({} planes)".format(z_name, nz))
-#         self.OnValuesChanged(None)
-
-#     def draw_plane(self, reset_limits=False):
-#         self.update_view_choice()
-#         x, y = self.find_axes()
-#         if not reset_limits:
-#             xlim, ylim = self.ax.get_xlim(), self.ax.get_ylim()
-#         self.ax.clear()
-
-#         plane = self.find_shown_plane()
-#         start = np.max(np.abs(plane)) / self.x_val
-#         levels = start * 1.2 ** np.arange(20)
-#         X, Y = np.meshgrid(y, x)
-#         linewidth = getattr(self.main_frame, "contour_linewidth", 0.5)
-#         with warnings.catch_warnings():
-#             warnings.simplefilter("ignore")
-#             self.ax.contour(Y, X, plane, levels, colors=getattr(self.main_frame, "cmap", "#e41a1c"),
-#                             linewidths=linewidth)
-#             self.ax.contour(Y, X, plane, -levels[::-1],
-#                             colors=getattr(self.main_frame, "cmap_neg", "#377eb8"),
-#                             linewidths=linewidth)
-
-#         self.points = None
-#         if len(self.peaks["peak_name"]) > 0:
-#             colours = ["darkviolet" if i in self.selected_indexes else "k"
-#                        for i in range(len(self.peaks["peak_name"]))]
-#             self.points = self.ax.scatter(self.peaks["shift1"], self.peaks["shift2"],
-#                                           s=8, c=colours, zorder=3, picker=5)
-#         self.annotation = self.ax.annotate("", xy=(0, 0), xytext=(15, 15),
-#                                            textcoords="offset points",
-#                                            bbox=dict(boxstyle="round", fc="w"),
-#                                            arrowprops=dict(arrowstyle="->"))
-#         self.annotation.set_visible(False)
-
-#         if self.selected_region is not None:
-#             xmin, xmax, ymin, ymax = self.selected_region
-#             self.ax.add_patch(patches.Rectangle((xmin, ymin), xmax - xmin, ymax - ymin,
-#                                                 lw=1, edgecolor="darkviolet",
-#                                                 facecolor="none", ls="--"))
-#         if self.cross_position is not None:
-#             self.ax.plot(*self.cross_position, marker="X", color="k", zorder=4)
-
-#         labels = self.find_axis_labels()
-#         self.ax.set_xlabel(labels[0])
-#         self.ax.set_ylabel(labels[1])
-
-#         if reset_limits:
-#             try:
-#                 self.ax.set_xlim(*self.main_frame.x_limits(x))
-#                 self.ax.set_ylim(*self.main_frame.y_limits(y))
-#             except (AttributeError, TypeError):
-#                 self.ax.set_xlim(max(x), min(x))
-#                 self.ax.set_ylim(max(y), min(y))
-#         else:
-#             self.ax.set_xlim(xlim)
-#             self.ax.set_ylim(ylim)
-
-#         title = self.view_choice.GetStringSelection()
-#         if self.peaklist_file:
-#             title += " - " + os.path.basename(self.peaklist_file)
-#         self.ax.set_title(title, fontsize=10)
-#         self.canvas.draw_idle()
-
-#     def draw_trace(self):
-#         self.ax_trace.clear()
-#         if self.cross_position is None:
-#             self.ax_trace.text(0.5, 0.5, "Click the spectrum to see\nthe intensity through\n"
-#                                "the pseudo dimension", ha="center", va="center",
-#                                transform=self.ax_trace.transAxes)
-#             self.canvas.draw_idle()
-#             return
-
-#         data = self.find_data()
-#         x, y = self.find_axes()
-#         i = int(np.argmin(np.abs(x - self.cross_position[0])))
-#         j = int(np.argmin(np.abs(y - self.cross_position[1])))
-#         trace = np.real(data[:, i, j])
-
-#         values = self.read_values(quiet=True)
-#         if values is None:
-#             values, label = np.arange(1, len(trace) + 1), "Plane"
-#         else:
-#             label = value_axis_label(self.find_mode())
-
-#         self.ax_trace.plot(values, trace, "o-", ms=3, lw=0.8, color="tab:red")
-#         shown = self.view_choice.GetSelection() - 1
-#         if 0 <= shown < len(trace):
-#             self.ax_trace.plot(values[shown], trace[shown], "o", mfc="none", mec="k", ms=9)
-#         self.ax_trace.axhline(0, color="grey", lw=0.5)
-#         self.ax_trace.set_xlabel(label)
-#         self.ax_trace.set_ylabel("Intensity")
-#         self.ax_trace.set_title("At ({:.3f}, {:.3f})".format(x[i], y[j]), fontsize=10)
-#         self.canvas.draw_idle()
-
-#     # ------------------------------------------------------------ events ----
-
-#     def OnContour(self, event):
-#         self.x_val = 10 ** float(self.contour_slider.GetValue())
-#         self.draw_plane()
-
-#     def OnModeChoice(self, event):
-#         cpmg = self.find_mode() == CPMG
-#         self.values_label.SetLabel("CPMG frequencies (Hz):" if cpmg else "Delays (s):")
-#         self.t_relax_label.Enable(cpmg)
-#         self.t_relax_box.Enable(cpmg)
-#         self.panel.Layout()
-#         if event is not None:
-#             self.draw_trace()
-
-#     def OnValuesChanged(self, event):
-#         nz = self.find_plane_count()
-#         try:
-#             values = parse_value_list(self.values_box.GetValue())
-#             count = len(values)
-#             repeats = len(find_duplicate_groups(values)) if count == nz else 0
-#             text = "{} of {} values".format(count, nz)
-#             if count == nz:
-#                 text += ", {} repeated value{}".format(repeats, "" if repeats == 1 else "s")
-#             colour = wx.Colour(0, 120, 0) if count == nz else wx.Colour(180, 0, 0)
-#         except ValueError:
-#             text, colour = "The list cannot be read", wx.Colour(180, 0, 0)
-#         self.values_info.SetLabel(text)
-#         self.values_info.SetForegroundColour(colour)
-#         self.panel.Layout()
-#         if event is not None and hasattr(self, "ax_trace"):
-#             self.draw_trace()
-
-#     def OnLoadValues(self, event):
-#         dlg = wx.FileDialog(self, "Select the list of delays / CPMG frequencies",
-#                             style=wx.FD_OPEN)
-#         dlg.SetDirectory(os.getcwd())
-#         if dlg.ShowModal() != wx.ID_OK:
-#             dlg.Destroy()
-#             return
-#         path = dlg.GetPath()
-#         dlg.Destroy()
-#         try:
-#             with open(path) as file:
-#                 values = parse_value_list(file.read())
-#         except (OSError, ValueError) as error:
-#             message(self, "The list could not be read ({}).".format(error))
-#             return
-#         self.values_box.SetValue(", ".join("{:g}".format(v) for v in values))
-
-#     def OnRegionToggle(self, event):
-#         if self.region_toggle.GetValue() and navigation_active(self.toolbar):
-#             mode = str(self.toolbar.mode).lower()
-#             if "pan" in mode:
-#                 self.toolbar.pan()
-#             elif "zoom" in mode:
-#                 self.toolbar.zoom()
-
-#     def on_press(self, event):
-#         if navigation_active(self.toolbar) or event.inaxes is not self.ax:
-#             return
-#         if self.region_toggle.GetValue():
-#             self.dragger.press(event)
-#             return
-
-#         self.cross_position = (event.xdata, event.ydata)
-#         if self.points is not None:
-#             contains, details = self.points.contains(event)
-#             if contains:
-#                 index = int(details["ind"][0])
-#                 self.cross_position = (self.peaks["shift1"][index], self.peaks["shift2"][index])
-#                 if self.selected_region is None:
-#                     self.selected_indexes = [index]
-#         self.draw_plane()
-#         self.draw_trace()
-
-#     def on_motion(self, event):
-#         if self.dragger.motion(event):
-#             return
-#         if self.points is None or event.inaxes is not self.ax:
-#             return
-#         contains, details = self.points.contains(event)
-#         if contains:
-#             index = int(details["ind"][0])
-#             self.annotation.xy = (self.peaks["shift1"][index], self.peaks["shift2"][index])
-#             self.annotation.set_text(self.peaks["peak_name"][index])
-#             self.annotation.set_visible(True)
-#             self.canvas.draw_idle()
-#         elif self.annotation.get_visible():
-#             self.annotation.set_visible(False)
-#             self.canvas.draw_idle()
-
-#     def on_release(self, event):
-#         self.dragger.release(event)
-
-#     def on_region_selected(self, region):
-#         self.selected_region = region
-#         xmin, xmax, ymin, ymax = region
-#         self.selected_indexes = [
-#             i for i in range(len(self.peaks["peak_name"]))
-#             if xmin < self.peaks["shift1"][i] < xmax and ymin < self.peaks["shift2"][i] < ymax
-#         ]
-#         self.draw_plane()
-
-#     # ------------------------------------------------------------- peaks ----
-
-#     def set_peaks(self, names, shift1, shift2, source):
-#         x, y = self.find_axes()
-
-#         def fraction_inside(values, axis):
-#             values = np.asarray(values, float)
-#             return np.mean((values > np.min(axis)) & (values < np.max(axis))) if len(values) else 0
-
-#         straight = fraction_inside(shift1, x) + fraction_inside(shift2, y)
-#         swapped = fraction_inside(shift2, x) + fraction_inside(shift1, y)
-#         if swapped > straight:
-#             shift1, shift2 = shift2, shift1
-#         if max(straight, swapped) == 0:
-#             message(self, "None of the peaks lie within the spectrum. They have been "
-#                     "loaded anyway, please check the peaklist and data orientation.")
-
-#         self.peaks = {"peak_name": list(names), "shift1": [float(v) for v in shift1],
-#                       "shift2": [float(v) for v in shift2]}
-#         self.peaklist_file = source
-#         self.selected_region = None
-#         self.selected_indexes = []
-#         self.peaklist_text.SetLabel("{} peaks ({})".format(len(names), os.path.basename(source)))
-#         self.panel.Layout()
-#         self.draw_plane()
-
-#     def OnLoadPeaklist(self, event):
-#         dlg = wx.FileDialog(self, "Select the 2D peaklist", style=wx.FD_OPEN)
-#         dlg.SetDirectory(os.getcwd())
-#         if dlg.ShowModal() != wx.ID_OK:
-#             dlg.Destroy()
-#             return
-#         path = dlg.GetPath()
-#         dlg.Destroy()
-
-#         names, shift1, shift2 = [], [], []
-#         try:
-#             with open(path) as file:
-#                 for line in file:
-#                     parts = line.split()
-#                     if len(parts) < 3:
-#                         continue
-#                     try:
-#                         a, b = float(parts[1]), float(parts[2])
-#                     except ValueError:
-#                         continue  # the header
-#                     names.append(parts[0])
-#                     shift1.append(a)
-#                     shift2.append(b)
-#         except OSError as error:
-#             message(self, "The peaklist could not be read ({}).".format(error))
-#             return
-#         if len(names) == 0:
-#             message(self, "No peaks could be read from {}.".format(path))
-#             return
-#         self.set_peaks(names, shift1, shift2, path)
-
-#     def OnPickPeaks(self, event):
-#         if len(self.peaks["peak_name"]) > 0:
-#             if message(self, "Replace the current peaks with newly picked peaks?",
-#                        style=wx.YES_NO) != wx.ID_YES:
-#                 return
-#         plane = self.find_shown_plane()
-#         try:
-#             pthres, nthres = find_pick_thresholds(plane, float(self.threshold_box.GetValue()),
-#                                                   "Positive Peaks")
-#         except ValueError:
-#             message(self, "The threshold must be a number between 0 and 100.")
-#             return
-#         picked = pick_peaks(plane, pthres, nthres, "thres", msep=[1, 1])
-#         if picked is None or len(picked) == 0:
-#             message(self, "No peaks were found, try a lower threshold.")
-#             return
-#         x, y = self.find_axes()
-#         shift1 = [x[int(round(v))] for v in picked["Y_AXIS"]]
-#         shift2 = [y[int(round(v))] for v in picked["X_AXIS"]]
-#         names = [str(i + 1) for i in range(len(shift1))]
-#         self.set_peaks(names, shift1, shift2, "picked on " + self.view_choice.GetStringSelection())
-
-#     def apply_fitted_positions(self, result):
-#         updated = 0
-#         for n, index in enumerate(result.peak_indexes):
-#             if not (np.isfinite(result.shift1[n]) and np.isfinite(result.shift2[n])):
-#                 continue
-#             if index < len(self.peaks["peak_name"]) and self.peaks["peak_name"][index] == result.names[n]:
-#                 self.peaks["shift1"][index] = float(result.shift1[n])
-#                 self.peaks["shift2"][index] = float(result.shift2[n])
-#                 updated += 1
-#         self.draw_plane()
-#         return updated
-
-#     # --------------------------------------------------------------- fit ----
-
-#     def run_fit(self, selected_only):
-#         if len(self.peaks["peak_name"]) == 0:
-#             message(self, "Please load or pick some 2D peaks first.")
-#             return
-#         if selected_only:
-#             if self.selected_region is None or len(self.selected_indexes) == 0:
-#                 message(self, "Please select a region containing peaks with the "
-#                         "'Select region (drag)' button first.")
-#                 return
-#             indexes = list(self.selected_indexes)
-#         else:
-#             indexes = list(range(len(self.peaks["peak_name"])))
-
-#         mode = self.find_mode()
-#         values = self.read_values(quiet=False)
-#         if values is None:
-#             return
-#         t_relax = None
-#         if mode == CPMG:
-#             t_relax = self.read_t_relax()
-#             if t_relax is None:
-#                 return
-
-#         peaks = [{"name": self.peaks["peak_name"][i], "shift1": self.peaks["shift1"][i],
-#                   "shift2": self.peaks["shift2"][i], "index": i} for i in indexes]
-#         x, y = self.find_axes()
-#         fitter = GlobalPseudo3DFit(self.find_data(), x, y, peaks,
-#                                    self.selected_region if selected_only else None)
-
-#         dialog = wx.ProgressDialog("Fitting peaks", "Preparing the fit...", maximum=100,
-#                                    parent=self,
-#                                    style=wx.PD_APP_MODAL | wx.PD_CAN_ABORT | wx.PD_ELAPSED_TIME)
-
-#         def progress(done, total, text):
-#             keep_going, skip = dialog.Update(int(99 * done / max(total, 1)), text)
-#             return keep_going
-
-#         try:
-#             result = fitter.run(progress)
-#         except FitCancelled:
-#             return
-#         except Exception as error:
-#             message(self, "The fit failed ({}). Please check that the peaks sit close "
-#                     "to their maxima and try again.".format(error))
-#             return
-#         finally:
-#             dialog.Destroy()
-
-#         if len(result.failed) > 0:
-#             names = ", ".join(", ".join(group) for group, error in result.failed)
-#             message(self, "The fit failed for the following peaks, which are left out: "
-#                     + names)
-
-#         analysis = PseudoDimensionAnalysis(mode, values, result.intensities,
-#                                            result.fit_errors, t_relax)
-#         window = Pseudo3DFitWindow(
-#             self, result, analysis, self.find_hz_per_ppm(), self.find_axis_labels(),
-#             (getattr(self.main_frame, "ppm_axis_0", True), getattr(self.main_frame, "ppm_axis_1", True)),
-#         )
-#         self.result_windows.append(window)
-
-
-# # --------------------------------------------------------------------------- #
-# # Result window
-# # --------------------------------------------------------------------------- #
-
-
-# class Pseudo3DFitWindow(wx.Frame):
-#     """
-#     The result of a global pseudo-3D fit: the data and fit for each plane,
-#     intensities through the pseudo dimension (and R2,eff for CPMG), a table of
-#     the fitted values, and saving of everything to a folder called fits.
-#     """
-
-#     def __init__(self, parent, result, analysis, hz_per_ppm, axis_labels, ppm_axes):
-#         displays = [wx.Display(i) for i in range(wx.Display.GetCount())]
-#         index = max(wx.Display.GetFromWindow(parent), 0)
-#         size = displays[index].GetGeometry().GetSize()
-#         wx.Frame.__init__(self, parent=parent, title="Pseudo-3D fit result",
-#                           size=(int(0.9 * size[0]), int(0.88 * size[1])))
-
-#         self.bore = parent
-#         self.result = result
-#         self.analysis = analysis
-#         self.hz_per_ppm = hz_per_ppm
-#         self.axis_labels = axis_labels
-#         self.ppm_axes = ppm_axes
-#         self.nz = result.intensities.shape[1]
-#         self.npk = len(result.names)
-#         self.plane = 0
-#         self.selected_peak = 0
-#         self.save_region = None
-#         self.x_val = 10.0
-#         self.map_drawn = False
-#         self.Xg, self.Yg = np.meshgrid(result.y_values, result.x_values)
-#         self.contour_max = np.max(np.abs(result.data)) if result.data.size else 1.0
-
-#         self.panel = wx.Panel(self, -1)
-#         sizer = wx.BoxSizer(wx.VERTICAL)
-#         self.panel.SetSizer(sizer)
-
-#         plots = wx.BoxSizer(wx.HORIZONTAL)
-#         left, right = wx.BoxSizer(wx.VERTICAL), wx.BoxSizer(wx.VERTICAL)
-#         self.fig_map = Figure()
-#         self.canvas_map = FigCanvas(self.panel, -1, self.fig_map)
-#         self.toolbar_map = NavigationToolbar(self.canvas_map)
-#         left.Add(self.canvas_map, 1, wx.EXPAND)
-#         left.Add(self.toolbar_map, 0, wx.EXPAND)
-#         self.fig_curves = Figure()
-#         self.canvas_curves = FigCanvas(self.panel, -1, self.fig_curves)
-#         self.toolbar_curves = NavigationToolbar(self.canvas_curves)
-#         right.Add(self.canvas_curves, 1, wx.EXPAND)
-#         right.Add(self.toolbar_curves, 0, wx.EXPAND)
-#         plots.Add(left, 3, wx.EXPAND)
-#         plots.Add(right, 2, wx.EXPAND)
-#         sizer.Add(plots, 5, wx.EXPAND)
-
-#         sizer.Add(self.make_controls(), 0, wx.ALIGN_CENTER_HORIZONTAL | wx.ALL, 4)
-
-#         self.grid = gridlib.Grid(self.panel)
-#         self.grid.Bind(gridlib.EVT_GRID_SELECT_CELL, self.OnGridSelect)
-#         sizer.Add(self.grid, 2, wx.EXPAND | wx.ALL, 4)
-
-#         self.ax_map = self.fig_map.add_subplot(111)
-#         self.dragger = RegionDragger(lambda: self.ax_map, self.canvas_map, self.on_region_selected)
-#         self.canvas_map.mpl_connect("button_press_event", self.on_map_press)
-#         self.canvas_map.mpl_connect("motion_notify_event", self.on_map_motion)
-#         self.canvas_map.mpl_connect("button_release_event", self.on_map_release)
-#         self.canvas_map.mpl_connect("key_press_event", self.on_key)
-#         self.canvas_curves.mpl_connect("pick_event", self.on_curve_pick)
-#         self.canvas_curves.mpl_connect("key_press_event", self.on_key)
-
-#         self.fill_grid()
-#         self.set_plane(0)
-#         self.Show()
-
-#     def make_controls(self):
-#         p = self.panel
-#         controls = wx.BoxSizer(wx.HORIZONTAL)
-
-#         previous = wx.Button(p, label="\u25c0 Previous")
-#         previous.Bind(wx.EVT_BUTTON, lambda e: self.set_plane(self.plane - 1))
-#         self.plane_slider = wx.Slider(p, value=0, minValue=0, maxValue=max(self.nz - 1, 1),
-#                                       size=(220, -1))
-#         self.plane_slider.Bind(wx.EVT_SLIDER, lambda e: self.set_plane(self.plane_slider.GetValue()))
-#         following = wx.Button(p, label="Next \u25b6")
-#         following.Bind(wx.EVT_BUTTON, lambda e: self.set_plane(self.plane + 1))
-#         self.plane_text = wx.StaticText(p, -1, "", size=(260, -1))
-
-#         self.contour_slider = FloatSlider(p, id=-1, value=1, minval=0, maxval=3, res=0.05,
-#                                           size=(150, 25))
-#         self.contour_slider.Bind(wx.EVT_SLIDER, self.OnContour)
-
-#         self.peak_choice = wx.Choice(p, choices=[str(name) for name in self.result.names])
-#         self.peak_choice.SetSelection(0)
-#         self.peak_choice.Bind(wx.EVT_CHOICE,
-#                               lambda e: self.select_peak(self.peak_choice.GetSelection()))
-
-#         self.region_toggle = wx.ToggleButton(p, label="Select region to save")
-#         clear = wx.Button(p, label="Clear region")
-#         clear.Bind(wx.EVT_BUTTON, lambda e: self.on_region_selected(None))
-#         update = wx.Button(p, label="Use fitted positions in peaklist")
-#         update.Bind(wx.EVT_BUTTON, self.OnUpdatePeaklist)
-#         save = wx.Button(p, label="Save fits")
-#         save.Bind(wx.EVT_BUTTON, self.OnSave)
-
-#         for item in [previous, self.plane_slider, following, self.plane_text,
-#                      wx.StaticText(p, -1, "Contours x:"), self.contour_slider,
-#                      wx.StaticText(p, -1, "Peak:"), self.peak_choice,
-#                      self.region_toggle, clear, update, save]:
-#             controls.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
-#         return controls
-
-#     # ----------------------------------------------------------- drawing ----
-
-#     def find_plane_text(self, plane):
-#         value = self.analysis.values[plane]
-#         if self.analysis.mode == RELAXATION:
-#             text = "delay = {:g} s".format(value)
-#         else:
-#             text = "\u03bd CPMG = {:g} Hz".format(value)
-#             if self.analysis.r2eff and plane in self.analysis.r2eff[0]["reference"]:
-#                 text += " (reference I0)"
-#         return "Plane {}/{}: {}".format(plane + 1, self.nz, text)
-
-#     def find_peaks_in_region(self, region):
-#         if region is None:
-#             return list(range(self.npk))
-#         xmin, xmax, ymin, ymax = region
-#         return [p for p in range(self.npk)
-#                 if xmin < self.result.shift1[p] < xmax and ymin < self.result.shift2[p] < ymax]
-
-#     def draw_contours(self, ax, plane, show_names=False, subset=None):
-#         """Data and fitted contours of one plane, with the fitted peak positions."""
-#         result = self.result
-#         start = self.contour_max / self.x_val
-#         levels = start * 1.2 ** np.arange(20)
-#         linewidth = getattr(self.bore.main_frame, "contour_linewidth", 0.5)
-#         data_colour = getattr(self.bore.main_frame, "cmap", "#e41a1c")
-#         with warnings.catch_warnings():
-#             warnings.simplefilter("ignore")
-#             ax.contour(self.Yg, self.Xg, result.data[plane], levels, colors=data_colour,
-#                        linewidths=linewidth)
-#             ax.contour(self.Yg, self.Xg, result.data[plane], -levels[::-1],
-#                        colors=getattr(self.bore.main_frame, "cmap_neg", "#377eb8"),
-#                        linewidths=linewidth)
-#             ax.contour(self.Yg, self.Xg, result.model[plane], levels, colors="grey",
-#                        linewidths=linewidth)
-#             ax.contour(self.Yg, self.Xg, result.model[plane], -levels[::-1], colors="grey",
-#                        linewidths=linewidth, linestyles="dashed")
-
-#         ax.scatter(result.initial_shift1, result.initial_shift2, s=12, marker="x",
-#                    c="grey", zorder=2)
-#         inside = set(self.find_peaks_in_region(self.save_region))
-#         colours = ["k" if (self.save_region is None or p in inside) else "darkgrey"
-#                    for p in range(self.npk)]
-#         points = ax.scatter(result.shift1, result.shift2, s=10, c=colours, zorder=3)
-
-#         if show_names:
-#             for p in (subset if subset is not None else range(self.npk)):
-#                 if np.isfinite(result.shift1[p]):
-#                     ax.annotate(str(result.names[p]), (result.shift1[p], result.shift2[p]),
-#                                 xytext=(4, 4), textcoords="offset points", fontsize=6)
-
-#         ax.legend([Line2D([0], [0], color=data_colour, lw=1.5),
-#                    Line2D([0], [0], color="grey", lw=1.5),
-#                    Line2D([0], [0], marker="x", color="grey", lw=0),
-#                    Line2D([0], [0], marker="o", color="k", lw=0)],
-#                   ["Data", "Global fit", "Initial position", "Fitted position"],
-#                   fontsize=7, loc="upper right")
-#         ax.set_xlabel(self.axis_labels[0])
-#         ax.set_ylabel(self.axis_labels[1])
-#         return points
-
-#     def draw_map(self):
-#         if self.map_drawn:
-#             xlim, ylim = self.ax_map.get_xlim(), self.ax_map.get_ylim()
-#         self.ax_map.clear()
-#         self.points = self.draw_contours(self.ax_map, self.plane)
-
-#         p = self.selected_peak
-#         self.ax_map.plot(self.result.shift1[p], self.result.shift2[p], "o", mfc="none",
-#                          mec="darkviolet", ms=12, mew=1.5, zorder=4)
-#         if self.save_region is not None:
-#             xmin, xmax, ymin, ymax = self.save_region
-#             self.ax_map.add_patch(patches.Rectangle((xmin, ymin), xmax - xmin, ymax - ymin,
-#                                                     lw=1, edgecolor="green", facecolor="none",
-#                                                     ls="--"))
-#         self.annotation = self.ax_map.annotate("", xy=(0, 0), xytext=(15, 15),
-#                                                textcoords="offset points",
-#                                                bbox=dict(boxstyle="round", fc="w"),
-#                                                arrowprops=dict(arrowstyle="->"))
-#         self.annotation.set_visible(False)
-#         self.ax_map.set_title(self.find_plane_text(self.plane), fontsize=10)
-
-#         if self.map_drawn:
-#             self.ax_map.set_xlim(xlim)
-#             self.ax_map.set_ylim(ylim)
-#         else:
-#             x, y = self.result.x_values, self.result.y_values
-#             self.ax_map.set_xlim((max(x), min(x)) if self.ppm_axes[0] else (min(x), max(x)))
-#             self.ax_map.set_ylim((max(y), min(y)) if self.ppm_axes[1] else (min(y), max(y)))
-#             self.map_drawn = True
-#         self.canvas_map.draw_idle()
-
-#     def draw_curves(self):
-#         self.fig_curves.clear()
-#         if self.analysis.mode == CPMG:
-#             ax_int = self.fig_curves.add_subplot(211)
-#             ax_r2 = self.fig_curves.add_subplot(212)
-#         else:
-#             ax_int, ax_r2 = self.fig_curves.add_subplot(111), None
-#         draw_peak_curves(self.analysis, self.selected_peak, ax_int, ax_r2,
-#                          current=self.plane, name=self.result.names[self.selected_peak],
-#                          pickable=True)
-#         try:
-#             self.fig_curves.tight_layout()
-#         except Exception:
-#             pass
-#         self.canvas_curves.draw_idle()
-
-#     def fill_grid(self):
-#         headers, rows = build_summary_table(self.result, self.analysis, self.hz_per_ppm,
-#                                             self.axis_labels, range(self.npk))
-#         self.grid.CreateGrid(len(rows), len(headers))
-#         for column, header in enumerate(headers):
-#             self.grid.SetColLabelValue(column, header)
-#         for row, values in enumerate(rows):
-#             for column, value in enumerate(values):
-#                 self.grid.SetCellValue(row, column, value)
-#                 self.grid.SetReadOnly(row, column, True)
-#         self.grid.AutoSizeColumns()
-
-#     # ------------------------------------------------------------ events ----
-
-#     def set_plane(self, plane):
-#         self.plane = int(np.clip(plane, 0, self.nz - 1))
-#         self.plane_slider.SetValue(self.plane)
-#         self.plane_text.SetLabel(self.find_plane_text(self.plane))
-#         self.draw_map()
-#         self.draw_curves()
-
-#     def select_peak(self, p):
-#         if p is None or p < 0 or p >= self.npk:
-#             return
-#         self.selected_peak = int(p)
-#         self.peak_choice.SetSelection(self.selected_peak)
-#         self.draw_map()
-#         self.draw_curves()
-
-#     def OnContour(self, event):
-#         self.x_val = 10 ** float(self.contour_slider.GetValue())
-#         self.draw_map()
-
-#     def OnGridSelect(self, event):
-#         self.select_peak(event.GetRow())
-#         event.Skip()
-
-#     def on_key(self, event):
-#         if event.key == "right":
-#             self.set_plane(self.plane + 1)
-#         elif event.key == "left":
-#             self.set_plane(self.plane - 1)
-
-#     def on_curve_pick(self, event):
-#         indexes = getattr(event.artist, "plane_indexes", None)
-#         if indexes is None or len(event.ind) == 0 or len(indexes) == 0:
-#             return
-#         self.set_plane(indexes[int(event.ind[0])])
-
-#     def on_map_press(self, event):
-#         if navigation_active(self.toolbar_map) or event.inaxes is not self.ax_map:
-#             return
-#         if self.region_toggle.GetValue():
-#             self.dragger.press(event)
-#             return
-#         contains, details = self.points.contains(event)
-#         if contains:
-#             self.select_peak(int(details["ind"][0]))
-
-#     def on_map_motion(self, event):
-#         if self.dragger.motion(event) or event.inaxes is not self.ax_map:
-#             return
-#         contains, details = self.points.contains(event)
-#         if contains:
-#             p = int(details["ind"][0])
-#             self.annotation.xy = (self.result.shift1[p], self.result.shift2[p])
-#             self.annotation.set_text(str(self.result.names[p]))
-#             self.annotation.set_visible(True)
-#             self.canvas_map.draw_idle()
-#         elif self.annotation.get_visible():
-#             self.annotation.set_visible(False)
-#             self.canvas_map.draw_idle()
-
-#     def on_map_release(self, event):
-#         self.dragger.release(event)
-
-#     def on_region_selected(self, region):
-#         self.save_region = region
-#         self.draw_map()
-
-#     def OnUpdatePeaklist(self, event):
-#         try:
-#             updated = self.bore.apply_fitted_positions(self.result)
-#         except RuntimeError:
-#             message(self, "The pseudo-3D window has been closed.")
-#             return
-#         message(self, "The positions of {} peaks in the pseudo-3D window have been "
-#                 "updated to the fitted positions.".format(updated))
-
-#     # -------------------------------------------------------------- save ----
-
-#     def OnSave(self, event):
-#         if self.save_region is None:
-#             if message(self, "No region has been selected. Save the fits of all {} "
-#                        "fitted peaks?".format(self.npk), style=wx.YES_NO) != wx.ID_YES:
-#                 return
-#         indexes = [p for p in self.find_peaks_in_region(self.save_region)
-#                    if np.isfinite(self.result.shift1[p])]
-#         if len(indexes) == 0:
-#             message(self, "There are no fitted peaks in the selected region.")
-#             return
-
-#         folder = os.path.join(os.getcwd(), "fits")
-#         if os.path.exists(os.path.join(folder, "summary.txt")):
-#             if message(self, "{} already holds saved fits. Overwrite them?".format(folder),
-#                        style=wx.YES_NO) != wx.ID_YES:
-#                 return
-
-#         try:
-#             with wx.BusyCursor():
-#                 self.save_fits(folder, indexes)
-#         except OSError as error:
-#             message(self, "The fits could not be saved ({}).".format(error))
-#             return
-#         message(self, "The fits of {} peaks have been saved in {}.".format(len(indexes), folder))
-
-#     def save_fits(self, folder, indexes):
-#         plots = os.path.join(folder, "plots")
-#         os.makedirs(plots, exist_ok=True)
-#         analysis, result = self.analysis, self.result
-
-#         header = [
-#             "# Pseudo-3D global fit, saved {}".format(datetime.datetime.now().isoformat(timespec="seconds")),
-#             "# Analysis: {}".format(analysis.mode),
-#             "# Values (one per plane): {}".format(", ".join("{:g}".format(v) for v in analysis.values)),
-#         ]
-#         if analysis.mode == CPMG:
-#             header.append("# T relax (s): {:g}. The first plane is the reference (I0).".format(analysis.t_relax))
-#         if self.save_region is not None:
-#             header.append("# Region: {} {:.4f}-{:.4f}, {} {:.4f}-{:.4f}".format(
-#                 self.axis_labels[0], self.save_region[0], self.save_region[1],
-#                 self.axis_labels[1], self.save_region[2], self.save_region[3]))
-#         header.append("# Linewidths are full widths at half maximum of the fitted Gaussians.")
-#         header.append("# Intensity errors come from the differences between planes with repeated "
-#                       "values ('duplicates') or, without repeats, from the fit residual.")
-
-#         headers, rows = build_summary_table(result, analysis, self.hz_per_ppm,
-#                                             self.axis_labels, indexes)
-#         with open(os.path.join(folder, "summary.txt"), "w") as file:
-#             file.write("\n".join(header) + "\n")
-#             file.write("\t".join(headers) + "\n")
-#             for row in rows:
-#                 file.write("\t".join(row) + "\n")
-
-#         with open(os.path.join(folder, "intensities.txt"), "w") as file:
-#             file.write("\n".join(header) + "\n")
-#             columns = ["Plane", "Value"]
-#             for p in indexes:
-#                 columns += [str(result.names[p]), str(result.names[p]) + "_error"]
-#             file.write("\t".join(columns) + "\n")
-#             for z in range(self.nz):
-#                 line = [str(z + 1), "{:g}".format(analysis.values[z])]
-#                 for p in indexes:
-#                     line += [format_number(analysis.intensities[p, z], 8),
-#                              format_number(analysis.errors[p, z], 6)]
-#                 file.write("\t".join(line) + "\n")
-
-#         if analysis.mode == CPMG:
-#             with open(os.path.join(folder, "r2eff.txt"), "w") as file:
-#                 file.write("\n".join(header) + "\n")
-#                 columns = ["Plane", "nu_CPMG (Hz)"]
-#                 for p in indexes:
-#                     columns += [str(result.names[p]) + "_R2eff", str(result.names[p]) + "_error"]
-#                 file.write("\t".join(columns) + "\n")
-#                 others = analysis.r2eff[indexes[0]]["indexes"]
-#                 for k, z in enumerate(others):
-#                     line = [str(z + 1), "{:g}".format(analysis.values[z])]
-#                     for p in indexes:
-#                         r2 = analysis.r2eff[p]
-#                         line += [format_number(r2["r2"][k], 6), format_number(r2["r2_err"][k], 6)]
-#                     file.write("\t".join(line) + "\n")
-
-#         for p in indexes:
-#             if analysis.mode == CPMG:
-#                 figure = Figure(figsize=(10, 4))
-#                 FigureCanvasAgg(figure)
-#                 ax_int, ax_r2 = figure.subplots(1, 2)
-#             else:
-#                 figure = Figure(figsize=(6, 4.5))
-#                 FigureCanvasAgg(figure)
-#                 ax_int, ax_r2 = figure.add_subplot(111), None
-#             draw_peak_curves(analysis, p, ax_int, ax_r2, name=result.names[p])
-#             figure.tight_layout()
-#             figure.savefig(os.path.join(plots, safe_file_name(result.names[p]) + ".png"), dpi=150)
-
-#         figure = Figure(figsize=(8, 7))
-#         FigureCanvasAgg(figure)
-#         ax = figure.add_subplot(111)
-#         self.draw_contours(ax, 0, show_names=True, subset=indexes)
-#         if self.save_region is not None:
-#             xmin, xmax, ymin, ymax = self.save_region
-#             ax.set_xlim((xmax, xmin) if self.ppm_axes[0] else (xmin, xmax))
-#             ax.set_ylim((ymax, ymin) if self.ppm_axes[1] else (ymin, ymax))
-#         else:
-#             ax.set_xlim(self.ax_map.get_xlim())
-#             ax.set_ylim(self.ax_map.get_ylim())
-#         ax.set_title("Plane 1: data and global fit")
-#         figure.tight_layout()
-#         figure.savefig(os.path.join(folder, "overview_plane1.png"), dpi=150)
+            figure.savefig(os.path.join(folder, "overview_plane{}.".format(overview_plane + 1)
+                                        + extension), dpi=150)
+
+
+
+
+
+# --------------------------------------------------------------------------- #
+# Relaxation rates / hetNOEs against residue number (the framework of
+# compare_relaxation.py, inside the application)
+# --------------------------------------------------------------------------- #
+
+# The quantities which can be plotted, with the summary.txt columns they come from
+RESIDUE_QUANTITIES = {
+    "R": {"title": "Relaxation rate", "axis": r"R (s$^{-1}$)", "column": "R (1/s)",
+          "error": "R error (1/s)", "interval": r"R ([\d.]+)% \(1/s\)"},
+    "T": {"title": "Relaxation time", "axis": "T (s)", "column": "T (s)",
+          "error": "T error (s)", "interval": r"T ([\d.]+)% \(s\)"},
+    "NOE": {"title": "Heteronuclear NOE", "axis": r"NOE ($I_{sat}/I_{ref}$)",
+            "column": "NOE", "error": "NOE error", "interval": r"NOE ([\d.]+)%"},
+    "Enhancement": {"title": "Fractional enhancement",
+                    "axis": r"$(I_{sat}-I_{ref})/I_{ref}$", "column": "Enhancement",
+                    "error": "Enhancement error", "interval": r"Enhancement ([\d.]+)%"},
+}
+
+# Colours for the minor states, different from the default matplotlib cycle
+MINOR_COLOURS = ["#e7298a", "#66a61e", "#e6ab02", "#7570b3", "#a6761d", "#1b9e77"]
+
+
+def residue_colour(k):
+    cycle = matplotlib.rcParams["axes.prop_cycle"].by_key()["color"]
+    return cycle[k % len(cycle)]
+
+
+def to_float(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return np.nan
+
+
+def parse_peak_name(name):
+    """
+    (residue number, residue type, suffix) of a peak name, or None. Both orders
+    are read: 2QH-N -> (2, "Q", "H-N") and Q2H-N -> (2, "Q", "H-N").
+    """
+    name = str(name).strip()
+    match = re.match(r"^(\d+)([A-Za-z])(.*)$", name)
+    if match:
+        return int(match.group(1)), match.group(2).upper(), match.group(3)
+    match = re.match(r"^([A-Za-z])(\d+)(.*)$", name)
+    if match:
+        return int(match.group(2)), match.group(1).upper(), match.group(3)
+    return None
+
+
+def is_minor_state(suffix):
+    """Minor states have a suffix ending in a number, e.g. the H-N2 of 2QH-N2."""
+    return bool(re.search(r"\d$", suffix))
+
+
+def parse_residue_list(text):
+    """The residue numbers of text such as '12, 30-35 41'."""
+    residues = set()
+    for token in re.split(r"[\s,;]+", str(text).strip()):
+        if token == "":
+            continue
+        match = re.fullmatch(r"(\d+)\s*-\s*(\d+)", token)
+        if match:
+            a, b = sorted([int(match.group(1)), int(match.group(2))])
+            residues.update(range(a, b + 1))
+        elif token.isdigit():
+            residues.add(int(token))
+        else:
+            raise ValueError("'{}' is not a residue number or range".format(token))
+    return residues
+
+
+def residue_ranges(residues):
+    """12, 30-35, 41 from a set of residue numbers."""
+    residues = sorted(residues)
+    parts, start = [], None
+    for i, r in enumerate(residues):
+        if start is None:
+            start = r
+        if i == len(residues) - 1 or residues[i + 1] != r + 1:
+            parts.append(str(start) if start == r else "{}-{}".format(start, r))
+            start = None
+    return ", ".join(parts)
+
+
+def find_summary_file(folder):
+    """The summary.txt of a fit folder, which may be given as its parent."""
+    for candidate in [os.path.join(folder, "summary.txt"),
+                      os.path.join(folder, "fits", "summary.txt")]:
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def read_summary_file(path):
+    """The column names and the rows of a summary.txt."""
+    headers, rows = None, []
+    with open(path) as file:
+        for line in file:
+            line = line.rstrip("\n")
+            if line.strip() == "" or line.startswith("#"):
+                continue
+            parts = [part.strip() for part in line.split("\t")]
+            if headers is None:
+                headers = parts
+            else:
+                rows.append(parts)
+    if headers is None:
+        raise ValueError("{} holds no table".format(path))
+    return headers, rows
+
+
+def read_bootstrap_samples(fit_folder, name):
+    """The bootstrap samples saved for a peak, as {"R": ...} or {"NOE": ...}."""
+    path = os.path.join(fit_folder, "bootstrap", safe_file_name(name) + ".txt")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as file:
+            head = "".join(line for line in file if line.startswith("#"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            values = np.loadtxt(path, ndmin=2, comments="#")
+    except (OSError, ValueError):
+        return None
+    if values.size == 0:
+        return None
+    if "NOE" in head:
+        return {"NOE": values[:, 0]}
+    if values.shape[1] > 1:
+        return {"R": values[:, 1]}
+    return None
+
+
+def find_analysis_samples(analysis, p):
+    """The bootstrap samples of a peak of a fit which has not been saved."""
+    if analysis.mode == RELAXATION:
+        samples = analysis.exp_fits[p].get("R_samples")
+        return None if samples is None else {"R": samples}
+    if analysis.mode == HETNOE:
+        samples = analysis.hetnoe[p].get("noe_samples")
+        return None if samples is None else {"NOE": samples}
+    return None
+
+
+def derive_samples(samples, quantity):
+    """The bootstrap samples of one quantity, worked out from those saved."""
+    if not samples:
+        return None
+    if quantity == "R":
+        s = samples.get("R")
+    elif quantity == "T":
+        r = samples.get("R")
+        s = None if r is None else 1.0 / r[r > 0]
+    elif quantity == "NOE":
+        s = samples.get("NOE")
+    else:
+        n = samples.get("NOE")
+        s = None if n is None else n - 1.0
+    if s is None:
+        return None
+    s = np.asarray(s, dtype=float)
+    s = s[np.isfinite(s)]
+    return s if len(s) > 20 else None
+
+
+def find_interval_columns(headers, pattern):
+    """The lower and upper percentile columns of a quantity, if it has them."""
+    found = []
+    for name in headers:
+        match = re.fullmatch(pattern, name)
+        if match:
+            found.append((float(match.group(1)), name))
+    if len(found) < 2:
+        return None, None
+    found.sort()
+    return found[0][1], found[-1][1]
+
+
+def default_label(folder):
+    """The name of the folder, or of the folder above it when it is called fits."""
+    folder = os.path.abspath(str(folder).rstrip("/\\"))
+    name = os.path.basename(folder)
+    if name.lower() == "fits":
+        name = os.path.basename(os.path.dirname(folder))
+    return name or folder
+
+def make_unique_label(label, existing):
+    """label, or label_2, label_3, ... if it is already used."""
+    label = str(label).strip() or "data"
+    base, n = label, 1
+    while label in existing:
+        n += 1
+        label = "{}_{}".format(base, n)
+    return label
+
+
+class ResidueDataset:
+    """The fitted values of one experiment, by residue (major and minor states)."""
+
+    def __init__(self, label, headers, rows, samples=None, source=""):
+        self.label = label
+        self.source = source
+        self.headers = list(headers)
+        self.entries = []
+        self.skipped = []
+        if "Peak" not in self.headers:
+            raise ValueError("the table has no 'Peak' column")
+        name_column = self.headers.index("Peak")
+        samples = samples or {}
+
+        for row in rows:
+            if name_column >= len(row):
+                continue
+            name = row[name_column]
+            parsed = parse_peak_name(name)
+            if parsed is None:
+                self.skipped.append(name)
+                continue
+            residue, residue_type, suffix = parsed
+            self.entries.append({
+                "name": name, "residue": residue, "type": residue_type,
+                "suffix": suffix, "minor": is_minor_state(suffix),
+                "row": {h: row[i] for i, h in enumerate(self.headers) if i < len(row)},
+                "samples": samples.get(name),
+            })
+
+    @classmethod
+    def from_folder(cls, folder, label):
+        path = find_summary_file(folder)
+        if path is None:
+            raise ValueError("no summary.txt was found in {} or {}".format(
+                folder, os.path.join(folder, "fits")))
+        headers, rows = read_summary_file(path)
+        fit_folder = os.path.dirname(path)
+        name_column = headers.index("Peak") if "Peak" in headers else None
+        samples = {}
+        if name_column is not None:
+            for row in rows:
+                if name_column < len(row):
+                    samples[row[name_column]] = read_bootstrap_samples(fit_folder, row[name_column])
+        return cls(label, headers, rows, samples, source=path)
+
+    def available(self):
+        return [q for q, spec in RESIDUE_QUANTITIES.items() if spec["column"] in self.headers]
+
+    def quantity_entries(self, quantity, minor):
+        """{(residue, suffix): entry} for the major (or minor) states."""
+        spec = RESIDUE_QUANTITIES[quantity]
+        low_column, high_column = find_interval_columns(self.headers, spec["interval"])
+        out = {}
+        for e in self.entries:
+            if e["minor"] != minor:
+                continue
+            value = to_float(e["row"].get(spec["column"]))
+            if not np.isfinite(value):
+                continue
+            key = (e["residue"], e["suffix"])
+            if key in out:
+                continue
+            out[key] = {
+                "name": e["name"], "residue": e["residue"], "type": e["type"],
+                "suffix": e["suffix"], "minor": minor, "value": value,
+                "error": to_float(e["row"].get(spec["error"])),
+                "low": to_float(e["row"].get(low_column)) if low_column else np.nan,
+                "high": to_float(e["row"].get(high_column)) if high_column else np.nan,
+                "samples": derive_samples(e["samples"], quantity),
+            }
+        return out
+
+
+class HiddenResidues:
+    """
+    Residues hidden from the plots. Whole residues (all their states) can be
+    hidden, or single peaks (residue, suffix). Either can apply to every data
+    set (label None) or to one data set.
+    """
+
+    def __init__(self):
+        self.residues = {None: set()}
+        self.peaks = {None: set()}
+
+    def hidden(self, label, key):
+        for scope in (None, label):
+            if key[0] in self.residues.get(scope, set()) or key in self.peaks.get(scope, set()):
+                return True
+        return False
+
+    def rename(self, old, new):
+        """Residues hidden in one data set follow it when it is renamed."""
+        for store in (self.residues, self.peaks):
+            if old in store:
+                store.setdefault(new, set()).update(store.pop(old))
+
+    def forget(self, label):
+        """Drop what was hidden in a data set which has been removed."""
+        self.residues.pop(label, None)
+        self.peaks.pop(label, None)
+
+    def toggle(self, key, scope=None, point_label=None):
+        """Hide a peak, or bring it back if it is hidden. True if it is now hidden."""
+        if self.hidden(point_label if scope is None else scope, key):
+            scopes = list(set(self.residues) | set(self.peaks)) if scope is None else [scope]
+            for s in scopes:
+                self.residues.get(s, set()).discard(key[0])
+                self.peaks.get(s, set()).discard(key)
+            return False
+        self.peaks.setdefault(scope, set()).add(key)
+        return True
+
+    def clear(self):
+        self.residues = {None: set()}
+        self.peaks = {None: set()}
+
+    def read_file(self, path):
+        """Read a file in the format of compare_relaxation.py (--exclude-file)."""
+        with open(path) as file:
+            for number, line in enumerate(file, 1):
+                line = line.split("#")[0].strip()
+                if line == "":
+                    continue
+                label = None
+                if ":" in line:
+                    label, line = [part.strip() for part in line.split(":", 1)]
+                try:
+                    self.residues.setdefault(label, set()).update(parse_residue_list(line))
+                except ValueError as error:
+                    raise ValueError("line {} of {}: {}".format(number, path, error))
+
+    def write_file(self, path, names):
+        """
+        Write the hidden residues so that compare_relaxation.py can read them.
+        Hidden minor states are written as comments, which it ignores.
+        names maps (residue, suffix) to a peak name.
+        """
+        def major_residues(scope):
+            residues = set(self.residues.get(scope, set()))
+            for key in self.peaks.get(scope, set()):
+                if not is_minor_state(key[1]):
+                    residues.add(key[0])
+            return residues
+
+        with open(path, "w") as file:
+            file.write("# Residues hidden in every data set\n")
+            everywhere = major_residues(None)
+            if everywhere:
+                file.write(residue_ranges(everywhere) + "\n")
+            file.write("# Residues hidden in one data set only (label: residues)\n")
+            for scope in sorted(s for s in set(self.residues) | set(self.peaks) if s is not None):
+                residues = major_residues(scope)
+                if residues:
+                    file.write("{}: {}\n".format(scope, residue_ranges(residues)))
+            file.write("# Hidden minor states (not read by compare_relaxation.py)\n")
+            for scope in set(self.peaks):
+                for key in sorted(self.peaks[scope]):
+                    if is_minor_state(key[1]):
+                        file.write("# {}{}\n".format(
+                            "" if scope is None else scope + ": ",
+                            names.get(key, "{}{}".format(key[0], key[1]))))
+
+
+def compare_entries(a, b, mode, rng, samples=5000):
+    """
+    The ratio b/a (or difference b - a) of two entries. The error comes from
+    pairing their bootstrap samples when both have them, and from error
+    propagation otherwise.
+    """
+    if mode == "Ratio":
+        if a["value"] == 0:
+            return None
+        q = b["value"] / a["value"]
+    else:
+        q = b["value"] - a["value"]
+    out = {"value": q, "error": np.nan, "low": np.nan, "high": np.nan,
+           "method": "error propagation"}
+
+    if a["samples"] is not None and b["samples"] is not None:
+        da = rng.choice(a["samples"], samples)
+        db = rng.choice(b["samples"], samples)
+        if mode == "Ratio":
+            keep = np.abs(da) > 0
+            draws = db[keep] / da[keep]
+        else:
+            draws = db - da
+        draws = draws[np.isfinite(draws)]
+        if len(draws) > 20:
+            out["error"] = float(np.std(draws, ddof=1))
+            out["low"], out["high"] = percentile_interval(draws)
+            out["method"] = "bootstrap"
+    if out["method"] == "error propagation":
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if mode == "Ratio":
+                out["error"] = abs(q) * np.sqrt((a["error"] / a["value"]) ** 2
+                                                + (b["error"] / b["value"]) ** 2)
+            else:
+                out["error"] = np.sqrt(a["error"] ** 2 + b["error"] ** 2)
+    return out
+
+
+def residue_error_bars(entries, mode):
+    """Asymmetric error bars (2 x N), from the errors or the intervals."""
+    lower, upper = [], []
+    for e in entries:
+        if mode == "ci" and np.isfinite(e["low"]) and np.isfinite(e["high"]):
+            lower.append(max(e["value"] - e["low"], 0.0))
+            upper.append(max(e["high"] - e["value"], 0.0))
+        else:
+            error = e["error"] if np.isfinite(e["error"]) else 0.0
+            lower.append(error)
+            upper.append(error)
+    return np.array([lower, upper])
+
+
+def residue_offsets(number):
+    width = 0.6 / max(number, 1)
+    return [(k - (number - 1) / 2) * width for k in range(number)]
+
+
+class ResiduePlotWindow(wx.Frame):
+    """
+    Relaxation rates / times or hetNOEs against residue number, for the fit
+    which has just been done and for fit folders from other conditions.
+    Residues can be hidden by clicking, minor states can be shown on top, and
+    each data set can be compared with a reference by ratio or difference.
+    """
+
+    def __init__(self, parent, datasets):
+        displays = (wx.Display(i) for i in range(wx.Display.GetCount()))
+        sizes = [display.GetGeometry().GetSize() for display in displays]
+        self.display_index = max(wx.Display.GetFromWindow(parent), 0)
+        self.display_index_current = self.display_index
+        self.width = int(1.0 * sizes[self.display_index][0])
+        self.height = int(0.875 * sizes[self.display_index][1])
+        
+
+        # One data set (the fit which has just been done) or several fit folders
+        self.datasets = list(datasets) if isinstance(datasets, (list, tuple)) else [datasets]
+        title = "Results against residue number - " + " / ".join(d.label for d in self.datasets)
+        wx.Frame.__init__(self, parent=parent, title=title,
+                                  size=(self.width, self.height))
+
+        self.hidden = HiddenResidues()
+        self.rng = np.random.default_rng(0)
+        self.artists = []
+        self.hover = None
+        self.limits = None
+
+        self.panel_residue = wx.Panel(self, -1)
+        self.main_residue_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.panel_residue.SetSizer(self.main_residue_sizer)
+
+        self.fig_residue = Figure(layout="constrained")
+        self.canvas_residue = FigCanvas(self.panel_residue, -1, self.fig_residue)
+        self.toolbar_residue = NavigationToolbar(self.canvas_residue)
+        self.main_residue_sizer.Add(self.canvas_residue, 1, wx.EXPAND)
+        self.main_residue_sizer.Add(self.toolbar_residue, 0, wx.EXPAND)
+
+        self.residue_sizer = self.make_controls()
+        self.main_residue_sizer.Add(self.residue_sizer, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.ALL, 4)
+
+        self.canvas_residue.mpl_connect("pick_event", self.on_pick)
+        self.canvas_residue.mpl_connect("motion_notify_event", self.on_motion)
+
+        self.update_dataset_controls()
+        self.redraw(reset=True)
+
+        self.Show()
+        self.Centre()
+        # Resize to ensure that the canvas gets the correct DPI of the current display
+        w, h = self.GetSize()
+        self.SetSize(w + 1, h)
+        self.SetSize(w, h)
+        # Bind method to check/resize the window when the frame is moved
+        self.Bind(wx.EVT_MOVE, self.OnMoveFrame)
+
+        # Bind method to resize the window when the frame is resized
+        self.Bind(wx.EVT_SIZE, self.OnSizeFrame)
+
+    # ---------------------------------------------------- frame handling ----
+
+    def OnMoveFrame(self, event):
+        # Get the new default display if the frame is moved
+        displays = (wx.Display(i) for i in range(wx.Display.GetCount()))
+        sizes = [display.GetGeometry().GetSize() for display in displays]
+        display_index = wx.Display.GetFromWindow(self)
+        if display_index != wx.NOT_FOUND and display_index != self.display_index_current:
+            self.display_index_current = display_index
+            self.width = int(1.0 * sizes[display_index][0])
+            self.height = int(0.875 * sizes[display_index][1])
+            self.SetSize((self.width, self.height))
+            self.canvas_residue.SetSize(
+                (
+                    int(self.width * 0.0104),
+                    int((self.height - self.residue_sizer.GetMinSize()[1] - 100) * 0.0104),
+                )
+            )
+            self.fig_residue.set_size_inches(
+                self.width * 0.0104,
+                (self.height - self.residue_sizer.GetMinSize()[1] - 100) * 0.0104,
+            )
+        # Resize to ensure that the canvas gets the correct DPI of the current display
+        w, h = self.GetSize()
+        self.SetSize(w + 1, h)
+        self.SetSize(w, h)
+        self.UpdateResidueFrame()
+
+        event.Skip()
+
+    def OnSizeFrame(self, event):
+        # Get the new frame size
+        self.width, self.height = self.GetSize()
+        self.SetSize((self.width, self.height))
+        self.canvas_residue.SetSize(
+            (
+                int(self.width * 0.0104),
+                int((self.height - self.residue_sizer.GetMinSize()[1] - 100) * 0.0104),
+            )
+        )
+        self.fig_residue.set_size_inches(
+            self.width * 0.0104,
+            (self.height - self.residue_sizer.GetMinSize()[1] - 100) * 0.0104,
+        )
+        self.UpdateResidueFrame()
+        event.Skip()
+
+    def UpdateResidueFrame(self):
+        self.canvas_residue.draw()
+        self.canvas_residue.Refresh()
+        self.canvas_residue.Update()
+        self.panel_residue.Refresh()
+        self.panel_residue.Update()
+
+    # ------------------------------------------------------------ controls --
+
+    def make_controls(self):
+        p = self.panel_residue
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        row1, row2, row3 = (wx.BoxSizer(wx.HORIZONTAL), wx.BoxSizer(wx.HORIZONTAL),
+                            wx.BoxSizer(wx.HORIZONTAL))
+
+        # Filled by update_quantity_choice with what any data set holds
+        self.quantity_choice = wx.Choice(p, choices=[])
+        self.quantity_keys = []
+        self.quantity_choice.Bind(wx.EVT_CHOICE, lambda e: self.redraw(reset=True))
+
+        self.error_choice = wx.Choice(p, choices=["Errors (SD)", "{:g}% intervals".format(CONFIDENCE)])
+        self.error_choice.SetSelection(0)
+        self.error_choice.Bind(wx.EVT_CHOICE, lambda e: self.redraw())
+
+        self.minor_box = wx.CheckBox(p, -1, "Show minor states")
+        self.minor_box.SetToolTip("Peaks whose name ends in a number (e.g. 2QH-N2), drawn on "
+                                  "top as diamonds in a different colour.")
+        self.minor_box.Bind(wx.EVT_CHECKBOX, lambda e: self.redraw())
+        self.hidden_box = wx.CheckBox(p, -1, "Show hidden")
+        self.hidden_box.SetValue(True)
+        self.hidden_box.SetToolTip("Draw hidden residues as grey crosses so that they can "
+                                   "be clicked back.")
+        self.hidden_box.Bind(wx.EVT_CHECKBOX, lambda e: self.redraw())
+
+        self.compare_box = wx.CheckBox(p, -1, "Compare:")
+        self.compare_box.SetValue(True)
+        self.compare_box.Bind(wx.EVT_CHECKBOX, lambda e: self.redraw(reset=True))
+        self.compare_choice = wx.Choice(p, choices=["Ratio", "Difference"])
+        self.compare_choice.SetSelection(0)
+        self.compare_choice.Bind(wx.EVT_CHOICE, lambda e: self.redraw(reset=True))
+        self.reference_choice = wx.Choice(p, choices=[])
+        self.reference_choice.Bind(wx.EVT_CHOICE, lambda e: self.redraw(reset=True))
+
+        self.outlier_box = wx.TextCtrl(p, value="0", size=(40, -1), style=wx.TE_PROCESS_ENTER)
+        self.outlier_box.SetToolTip("Label residues whose ratio/difference is more than this "
+                                    "many SD from the mean (0 = no labels). Press Enter.")
+        self.outlier_box.Bind(wx.EVT_TEXT_ENTER, lambda e: self.redraw())
+
+        for item in [wx.StaticText(p, -1, "Plot:"), self.quantity_choice, self.error_choice,
+                     self.minor_box, self.hidden_box, self.compare_box, self.compare_choice,
+                     wx.StaticText(p, -1, "to"), self.reference_choice,
+                     wx.StaticText(p, -1, "Label outliers >"), self.outlier_box,
+                     wx.StaticText(p, -1, "SD")]:
+            row1.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        add = wx.Button(p, label="Add fit folder...")
+        add.Bind(wx.EVT_BUTTON, self.OnAddFolder)
+        add.SetToolTip("Overlay the results of a fits folder (or the folder holding it) "
+                       "for the same protein under different conditions.")
+        self.dataset_choice = wx.Choice(p, choices=[])
+        rename = wx.Button(p, label="Rename...")
+        rename.Bind(wx.EVT_BUTTON, self.OnRenameDataset)
+        remove = wx.Button(p, label="Remove data set")
+        remove.Bind(wx.EVT_BUTTON, self.OnRemoveDataset)
+        self.hide_text = wx.TextCtrl(p, value="", size=(160, -1), style=wx.TE_PROCESS_ENTER)
+        self.hide_text.SetToolTip("Residues hidden in every data set, e.g. 1-3, 55")
+        self.hide_text.Bind(wx.EVT_TEXT_ENTER, self.OnApplyHidden)
+        apply_hidden = wx.Button(p, label="Apply")
+        apply_hidden.Bind(wx.EVT_BUTTON, self.OnApplyHidden)
+        load_hidden = wx.Button(p, label="Load hidden list...")
+        load_hidden.Bind(wx.EVT_BUTTON, self.OnLoadHidden)
+        clear_hidden = wx.Button(p, label="Show all")
+        clear_hidden.Bind(wx.EVT_BUTTON, self.OnClearHidden)
+        save = wx.Button(p, label="Save (png, pdf, svg + table)")
+        save.Bind(wx.EVT_BUTTON, self.OnSave)
+        for item in [add, wx.StaticText(p, -1, "Data set:"), self.dataset_choice, rename,
+                     remove, wx.StaticText(p, -1, "Hide residues:"), self.hide_text,
+                     apply_hidden, load_hidden, clear_hidden, save]:
+            row2.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        self.status_text = wx.StaticText(p, -1, "")
+        row3.Add(wx.StaticText(p, -1, "Click a point to hide/show it in every data set, "
+                               "shift-click (top plot) for one data set only."),
+                 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        row3.Add(self.status_text, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        for row in [row1, row2, row3]:
+            sizer.Add(row, 0, wx.ALIGN_CENTER_HORIZONTAL)
+        return sizer
+
+    def update_quantity_choice(self):
+        """Offer every quantity which at least one data set holds."""
+        selection = self.quantity_choice.GetSelection()
+        current = (self.quantity_keys[selection]
+                   if self.quantity_keys and 0 <= selection < len(self.quantity_keys) else None)
+        keys = [q for q in RESIDUE_QUANTITIES
+                if any(q in d.available() for d in self.datasets)]
+        self.quantity_keys = keys
+        self.quantity_choice.SetItems(
+            [RESIDUE_QUANTITIES[q]["title"] + " (" + q + ")" for q in keys])
+        if keys:
+            self.quantity_choice.SetSelection(keys.index(current) if current in keys else 0)
+
+    def update_dataset_controls(self, reference=None):
+        labels = [d.label for d in self.datasets]
+        if reference is None:
+            reference = self.reference_choice.GetStringSelection()
+        self.reference_choice.SetItems(labels)
+        self.reference_choice.SetSelection(labels.index(reference) if reference in labels else 0)
+
+        selected = self.dataset_choice.GetStringSelection()
+        self.dataset_choice.SetItems(labels)
+        if labels:
+            self.dataset_choice.SetSelection(
+                labels.index(selected) if selected in labels else len(labels) - 1)
+
+        self.update_quantity_choice()
+        self.SetTitle("Results against residue number - " + " / ".join(labels))
+        self.panel_residue.Layout()
+
+    def find_quantity(self):
+        return self.quantity_keys[max(self.quantity_choice.GetSelection(), 0)]
+
+    # ----------------------------------------------------------- drawing ----
+
+    def find_datasets(self, quantity):
+        return [d for d in self.datasets if quantity in d.available()]
+
+    def find_reference(self, datasets):
+        label = self.reference_choice.GetStringSelection()
+        for d in datasets:
+            if d.label == label:
+                return d
+        return datasets[0]
+
+    def read_outlier_sd(self):
+        try:
+            return max(float(self.outlier_box.GetValue()), 0.0)
+        except ValueError:
+            return 0.0
+
+    def draw_figure(self, figure, interactive):
+        """Draw the plots into a figure, returning the clickable artists."""
+        figure.clear()
+        quantity = self.find_quantity()
+        spec = RESIDUE_QUANTITIES[quantity]
+        datasets = self.find_datasets(quantity)
+        reference = self.find_reference(datasets)
+        compare = len(datasets) > 1 and self.compare_box.GetValue()
+        compare_mode = self.compare_choice.GetStringSelection()
+        error_mode = "ci" if self.error_choice.GetSelection() == 1 else "sd"
+        show_minor = self.minor_box.GetValue()
+        show_hidden = interactive and self.hidden_box.GetValue()
+        states = [False, True] if show_minor else [False]
+
+        axes = figure.subplots(2 if compare else 1, 1, sharex=True, squeeze=False)[:, 0]
+        artists, residues = [], []
+
+        def register(artist, keys, label, entries, point_label=None):
+            artist.set_picker(5)
+            artist.keys = list(keys)
+            artist.dataset = label
+            artist.point_label = point_label or label
+            artist.entries = entries
+            artists.append(artist)
+
+        # The values of each data set
+        self.cache = {}
+        for k, (d, shift) in enumerate(zip(datasets, residue_offsets(len(datasets)))):
+            for minor in states:
+                entries = d.quantity_entries(quantity, minor)
+                self.cache[(d.label, minor)] = entries
+                keys = sorted(entries)
+                residues += [key[0] for key in keys]
+                kept = [key for key in keys if not self.hidden.hidden(d.label, key)]
+                removed = [key for key in keys if key not in kept]
+                colour = MINOR_COLOURS[k % len(MINOR_COLOURS)] if minor else residue_colour(k)
+                if kept:
+                    shown = [entries[key] for key in kept]
+                    container = axes[0].errorbar(
+                        [key[0] + shift for key in kept], [e["value"] for e in shown],
+                        yerr=residue_error_bars(shown, error_mode),
+                        fmt="D" if minor else "o", ms=5 if minor else 4, capsize=2,
+                        elinewidth=0.8, color=colour, zorder=4 if minor else 3,
+                        label="{}{} ({})".format(d.label, " minor states" if minor else "",
+                                                 len(kept)))
+                    register(container.lines[0], kept, d.label, entries)
+                if show_hidden and removed:
+                    (line,) = axes[0].plot([key[0] + shift for key in removed],
+                                           [entries[key]["value"] for key in removed],
+                                           "x", color="grey", ms=6, zorder=2)
+                    register(line, removed, d.label, entries)
+
+        axes[0].set_ylabel(spec["axis"])
+        axes[0].set_title(spec["title"])
+        axes[0].legend(fontsize=8)
+        axes[0].grid(alpha=0.3)
+
+        # Each data set compared with the reference
+        self.comparisons = {}
+        if compare:
+            baseline = 1.0 if compare_mode == "Ratio" else 0.0
+            axes[1].axhline(baseline, color="k", lw=0.8)
+            others = [d for d in datasets if d is not reference]
+            for k, (d, shift) in enumerate(zip(others, residue_offsets(len(others)))):
+                number = datasets.index(d)
+                for minor in states:
+                    ref_entries = self.cache[(reference.label, minor)]
+                    entries = self.cache[(d.label, minor)]
+                    values = {}
+                    for key in sorted(set(ref_entries) & set(entries)):
+                        q = compare_entries(ref_entries[key], entries[key], compare_mode, self.rng)
+                        if q is not None:
+                            q.update({"name": entries[key]["name"], "type": entries[key]["type"]})
+                            values[key] = q
+                    self.comparisons[(d.label, minor)] = values
+
+                    def hidden(key):
+                        return (self.hidden.hidden(d.label, key)
+                                or self.hidden.hidden(reference.label, key))
+
+                    kept = [key for key in sorted(values) if not hidden(key)]
+                    removed = [key for key in sorted(values) if hidden(key)]
+                    colour = (MINOR_COLOURS[number % len(MINOR_COLOURS)] if minor
+                              else residue_colour(number))
+                    if kept:
+                        shown = [values[key] for key in kept]
+                        y = np.array([e["value"] for e in shown])
+                        container = axes[1].errorbar(
+                            [key[0] + shift for key in kept], y,
+                            yerr=residue_error_bars(shown, error_mode),
+                            fmt="D" if minor else "o", ms=5 if minor else 4, capsize=2,
+                            elinewidth=0.8, color=colour, zorder=4 if minor else 3,
+                            label="{} vs {}{}".format(d.label, reference.label,
+                                                      " (minor)" if minor else ""))
+                        register(container.lines[0], kept, None, values, point_label=d.label)
+                        if not minor and len(y) > 1:
+                            mean, sd = float(np.mean(y)), float(np.std(y, ddof=1))
+                            axes[1].axhline(mean, color=colour, ls="--", lw=0.8,
+                                            label="mean = {:.3f} \u00b1 {:.3f} (SD)".format(mean, sd))
+                            axes[1].axhspan(mean - sd, mean + sd, color=colour, alpha=0.08, lw=0)
+
+                            # Label residues far from the mean, as --label-outliers does
+                            n_sd = self.read_outlier_sd()
+                            if n_sd > 0 and sd > 0:
+                                for key, value in zip(kept, y):
+                                    if abs(value - mean) > n_sd * sd:
+                                        axes[1].annotate(
+                                            values[key]["name"], (key[0] + shift, value),
+                                            xytext=(3, 3), textcoords="offset points",
+                                            fontsize=7, color=colour)
+                    if show_hidden and removed:
+                        (line,) = axes[1].plot([key[0] + shift for key in removed],
+                                               [values[key]["value"] for key in removed],
+                                               "x", color="grey", ms=6, zorder=2)
+                        register(line, removed, None, values, point_label=d.label)
+
+            axes[1].set_ylabel("{} {} {}".format(
+                compare_mode, "to" if compare_mode == "Ratio" else "from", reference.label))
+            axes[1].legend(fontsize=8)
+            axes[1].grid(alpha=0.3)
+
+        axes[-1].set_xlabel("Residue number")
+        if residues:
+            axes[0].set_xlim(min(residues) - 1, max(residues) + 1)
+        self.axes = axes
+        return artists
+
+    def redraw(self, reset=False):
+        keep = (not reset and self.limits is not None
+                and len(self.limits) == len(getattr(self, "axes", [])))
+        if keep:
+            self.limits = [(ax.get_xlim(), ax.get_ylim()) for ax in self.axes]
+        self.hover = None
+        self.artists = self.draw_figure(self.fig_residue, interactive=True)
+        if keep and len(self.limits) == len(self.axes):
+            for ax, (xlim, ylim) in zip(self.axes, self.limits):
+                ax.set_xlim(xlim)
+                ax.set_ylim(ylim)
+        self.limits = [(ax.get_xlim(), ax.get_ylim()) for ax in self.axes]
+        self.hide_text.ChangeValue(residue_ranges(self.hidden.residues.get(None, set())))
+        self.update_status()
+        self.canvas_residue.draw_idle()
+
+    def update_status(self):
+        quantity = self.find_quantity()
+        parts = []
+        for d in self.datasets:
+            if quantity not in d.available():
+                parts.append("{}: no {}".format(d.label, quantity))
+                continue
+            major = len(d.quantity_entries(quantity, False))
+            minor = len(d.quantity_entries(quantity, True))
+            text = "{}: {} residues".format(d.label, major)
+            if minor:
+                text += ", {} minor".format(minor)
+            if d.skipped:
+                text += ", {} unassigned skipped".format(len(d.skipped))
+            parts.append(text)
+        self.status_text.SetLabel("   " + "; ".join(parts))
+        self.panel_residue.Layout()
+
+    # ------------------------------------------------------------ events ----
+
+    def on_pick(self, event):
+        if navigation_active(self.toolbar_residue):
+            return
+        artist = event.artist
+        keys = getattr(artist, "keys", None)
+        if not keys or len(event.ind) == 0:
+            return
+        key = keys[int(event.ind[0])]
+        shift = event.mouseevent.key is not None and "shift" in str(event.mouseevent.key)
+        scope = artist.dataset if (shift and artist.dataset is not None) else None
+        self.hidden.toggle(key, scope, artist.point_label)
+        self.redraw()
+
+    def on_motion(self, event):
+        if event.inaxes is None:
+            return
+        for artist in self.artists:
+            if artist.axes is not event.inaxes:
+                continue
+            contains, details = artist.contains(event)
+            if not contains:
+                continue
+            key = artist.keys[int(details["ind"][0])]
+            entry = artist.entries[key]
+            text = "{} ({}): {}".format(entry.get("name", key), artist.point_label,
+                                        format_with_error(entry["value"], entry["error"]))
+            if self.hover is not None:
+                try:
+                    self.hover.remove()
+                except (ValueError, AttributeError, NotImplementedError):
+                    pass
+            self.hover = event.inaxes.annotate(
+                text, (event.xdata, event.ydata), xytext=(10, 10),
+                textcoords="offset points", fontsize=8,
+                bbox=dict(boxstyle="round", fc="w", alpha=0.9))
+            self.canvas_residue.draw_idle()
+            return
+        if self.hover is not None:
+            try:
+                self.hover.remove()
+            except (ValueError, AttributeError, NotImplementedError):
+                pass
+            self.hover = None
+            self.canvas_residue.draw_idle()
+
+    def OnAddFolder(self, event):
+        dlg = wx.DirDialog(self, "Select a fits folder (or the folder holding it)",
+                           defaultPath=os.getcwd())
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        folder = dlg.GetPath()
+        dlg.Destroy()
+
+        labels = [d.label for d in self.datasets]
+        dlg = wx.TextEntryDialog(self, "A name for this data set:", "Overlay",
+                                 make_unique_label(default_label(folder), labels))
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        label = make_unique_label(dlg.GetValue().strip() or default_label(folder), labels)
+        dlg.Destroy()
+
+        try:
+            dataset = ResidueDataset.from_folder(folder, label)
+        except (OSError, ValueError) as error:
+            message(self, "The fits could not be read ({}).".format(error))
+            return
+        if not dataset.available():
+            message(self, "{} holds no relaxation rates or hetNOEs (CPMG fits cannot be "
+                    "plotted against residue number).".format(dataset.source))
+            return
+        if self.find_quantity() not in dataset.available():
+            message(self, "{} holds {} rather than {}. Choose one of those under Plot to "
+                    "see it.".format(dataset.source, ", ".join(dataset.available()),
+                                     self.find_quantity()))
+        self.datasets.append(dataset)
+        self.update_dataset_controls()
+        self.redraw(reset=True)
+
+    def OnRemoveDataset(self, event):
+        label = self.dataset_choice.GetStringSelection()
+        if not label:
+            return
+        if len(self.datasets) == 1:
+            message(self, "This is the only data set, so it cannot be removed.")
+            return
+        self.datasets = [d for d in self.datasets if d.label != label]
+        self.hidden.forget(label)
+        self.update_dataset_controls()
+        self.redraw(reset=True)
+
+    def OnRenameDataset(self, event):
+        old = self.dataset_choice.GetStringSelection()
+        if not old:
+            return
+        dlg = wx.TextEntryDialog(self, "A new name for {}:".format(old), "Rename", old)
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        new = dlg.GetValue().strip()
+        dlg.Destroy()
+        if new == "" or new == old:
+            return
+        if new in [d.label for d in self.datasets]:
+            message(self, "Another data set is already called {}.".format(new))
+            return
+
+        reference = self.reference_choice.GetStringSelection()
+        for d in self.datasets:
+            if d.label == old:
+                d.label = new
+        self.hidden.rename(old, new)
+        self.dataset_choice.SetItems([d.label for d in self.datasets])
+        self.dataset_choice.SetStringSelection(new)
+        self.update_dataset_controls(reference=new if reference == old else reference)
+        self.redraw()
+
+    def OnApplyHidden(self, event):
+        try:
+            self.hidden.residues[None] = parse_residue_list(self.hide_text.GetValue())
+        except ValueError as error:
+            message(self, "The residues could not be read ({}).".format(error))
+            return
+        self.redraw()
+
+    def OnLoadHidden(self, event):
+        dlg = wx.FileDialog(self, "Select a list of hidden residues", style=wx.FD_OPEN)
+        dlg.SetDirectory(os.getcwd())
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        path = dlg.GetPath()
+        dlg.Destroy()
+        try:
+            self.hidden.read_file(path)
+        except (OSError, ValueError) as error:
+            message(self, "The list could not be read ({}).".format(error))
+            return
+        self.redraw()
+
+    def OnClearHidden(self, event):
+        self.hidden.clear()
+        self.redraw()
+
+    # -------------------------------------------------------------- save ----
+
+    def OnSave(self, event):
+        default = os.path.join(os.getcwd(), "fits")
+        dlg = wx.DirDialog(self, "Select the folder to save the plots and table in",
+                           defaultPath=default if os.path.isdir(default) else os.getcwd())
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        folder = dlg.GetPath()
+        dlg.Destroy()
+
+        quantity = self.find_quantity()
+        stem = "{}_vs_residue".format(quantity)
+        try:
+            with wx.BusyCursor():
+                datasets = self.find_datasets(quantity)
+                residues = [e["residue"] for d in datasets for e in d.entries]
+                span = (max(residues) - min(residues)) if residues else 50
+                rows = 2 if (len(datasets) > 1 and self.compare_box.GetValue()) else 1
+                figure = Figure(figsize=(float(np.clip(span * 0.08, 8, 20)), 4.5 * rows),
+                                layout="constrained")
+                FigureCanvasAgg(figure)
+                self.draw_figure(figure, interactive=False)
+                for extension in PLOT_FORMATS:
+                    figure.savefig(os.path.join(folder, stem + "." + extension), dpi=150)
+                self.write_table(os.path.join(folder, stem + ".txt"), quantity, datasets)
+                names = {(e["residue"], e["suffix"]): e["name"]
+                         for d in self.datasets for e in d.entries}
+                self.hidden.write_file(os.path.join(folder, "hidden_residues.txt"), names)
+        except OSError as error:
+            message(self, "The results could not be saved ({}).".format(error))
+            return
+        # The interactive plot was redrawn into another figure, so it is drawn again
+        self.redraw()
+        message(self, "Saved {0}.png/.pdf/.svg, {0}.txt and hidden_residues.txt in {1}. "
+                "hidden_residues.txt can be read by compare_relaxation.py with "
+                "--exclude-file.".format(stem, folder))
+
+    def write_table(self, path, quantity, datasets):
+        reference = self.find_reference(datasets)
+        others = [d for d in datasets if d is not reference]
+        entries = {(d.label, minor): d.quantity_entries(quantity, minor)
+                   for d in datasets for minor in (False, True)}
+        keys = sorted({key for values in entries.values() for key in values})
+        compare_mode = self.compare_choice.GetStringSelection()
+
+        columns = ["Residue", "Type", "State"]
+        for d in datasets:
+            columns += ["{} {}".format(d.label, c) for c in
+                        ["peak", quantity, "error", "low", "high", "hidden"]]
+        for d in others:
+            columns += ["{} vs {} {}".format(d.label, reference.label, c) for c in
+                        [compare_mode.lower(), "error", "low", "high", "errors from"]]
+
+        with open(path, "w") as file:
+            file.write("# {} against residue number, saved {}\n".format(
+                RESIDUE_QUANTITIES[quantity]["title"],
+                datetime.datetime.now().isoformat(timespec="seconds")))
+            for d in datasets:
+                file.write("# {}: {}\n".format(d.label, d.source))
+            file.write("# low/high are {:g}% intervals (nan when not bootstrapped)\n".format(CONFIDENCE))
+            file.write("\t".join(columns) + "\n")
+            for key in keys:
+                minor = is_minor_state(key[1])
+                types = {entries[(d.label, minor)][key]["type"] for d in datasets
+                         if key in entries[(d.label, minor)]}
+                line = [str(key[0]), "/".join(sorted(types)),
+                        ("minor " if minor else "major ") + key[1]]
+                for d in datasets:
+                    e = entries[(d.label, minor)].get(key)
+                    if e is None:
+                        line += ["", "nan", "nan", "nan", "nan", ""]
+                    else:
+                        line += [e["name"], format_number(e["value"], 6),
+                                 format_number(e["error"], 6), format_number(e["low"], 6),
+                                 format_number(e["high"], 6),
+                                 "yes" if self.hidden.hidden(d.label, key) else "no"]
+                for d in others:
+                    a = entries[(reference.label, minor)].get(key)
+                    b = entries[(d.label, minor)].get(key)
+                    q = None if (a is None or b is None) else compare_entries(
+                        a, b, compare_mode, self.rng)
+                    if q is None:
+                        line += ["nan", "nan", "nan", "nan", ""]
+                    else:
+                        line += [format_number(q["value"], 6), format_number(q["error"], 6),
+                                 format_number(q["low"], 6), format_number(q["high"], 6),
+                                 q["method"]]
+                file.write("\t".join(line) + "\n")
+
+
+
+class FitFolderDialog(wx.Dialog):
+    """
+    Choose the fit folders to plot against residue number, and give each one a
+    name. The first data set is the reference for the ratio plot.
+    """
+
+    def __init__(self, parent):
+        wx.Dialog.__init__(self, parent, title="Fit folders to plot against residue number",
+                           size=(860, 400),
+                           style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        self.datasets = []
+
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        sizer.Add(wx.StaticText(
+            self, -1,
+            "Add the fits folders (or the folders holding them) to compare, e.g. two "
+            "conditions of the same protein. Double-click a name to change it.\n"
+            "The first data set is the reference for the ratio plot (this can also be "
+            "changed in the plot window)."), 0, wx.ALL, 8)
+
+        self.grid = gridlib.Grid(self)
+        self.grid.CreateGrid(0, 3)
+        for column, (name, width) in enumerate([("Name", 200), ("Holds", 230),
+                                                ("Folder", 380)]):
+            self.grid.SetColLabelValue(column, name)
+            self.grid.SetColSize(column, width)
+        self.grid.SetRowLabelSize(30)
+        self.grid.SetSelectionMode(gridlib.Grid.GridSelectRows)
+        sizer.Add(self.grid, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
+
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        for label, handler in [("Add fit folder(s)...", self.on_add),
+                               ("Remove selected", self.on_remove),
+                               ("Move up", lambda e: self.on_move(-1)),
+                               ("Move down", lambda e: self.on_move(1))]:
+            button = wx.Button(self, label=label)
+            button.Bind(wx.EVT_BUTTON, handler)
+            buttons.Add(button, 0, wx.ALL, 3)
+        buttons.AddStretchSpacer()
+        ok = wx.Button(self, wx.ID_OK, "Plot")
+        ok.Bind(wx.EVT_BUTTON, self.on_ok)
+        buttons.Add(ok, 0, wx.ALL, 3)
+        buttons.Add(wx.Button(self, wx.ID_CANCEL, "Cancel"), 0, wx.ALL, 3)
+        sizer.Add(buttons, 0, wx.EXPAND | wx.ALL, 5)
+
+        self.SetSizer(sizer)
+        self.CentreOnParent()
+
+    # ------------------------------------------------------------- rows ----
+
+    def commit_edit(self):
+        """Keep a name which is still being typed."""
+        if self.grid.IsCellEditControlEnabled():
+            self.grid.SaveEditControlValue()
+            self.grid.HideCellEditControl()
+
+    def read_names(self):
+        self.commit_edit()
+        for row, dataset in enumerate(self.datasets):
+            dataset.label = self.grid.GetCellValue(row, 0).strip()
+
+    def fill_grid(self, select=None):
+        if self.grid.GetNumberRows() > 0:
+            self.grid.DeleteRows(0, self.grid.GetNumberRows())
+        self.grid.AppendRows(len(self.datasets))
+        for row, d in enumerate(self.datasets):
+            residues = len({e["residue"] for e in d.entries if not e["minor"]})
+            minor = sum(e["minor"] for e in d.entries)
+            holds = "{} ({} residues{})".format(
+                ", ".join(d.available()), residues,
+                ", {} minor".format(minor) if minor else "")
+            for column, value in enumerate([d.label, holds, d.source]):
+                self.grid.SetCellValue(row, column, value)
+                if column > 0:
+                    self.grid.SetReadOnly(row, column, True)
+        if select is not None and 0 <= select < len(self.datasets):
+            self.grid.SelectRow(select)
+            self.grid.SetGridCursor(select, 0)
+
+    def find_selected_row(self):
+        rows = self.grid.GetSelectedRows()
+        if rows:
+            return rows[0]
+        row = self.grid.GetGridCursorRow()
+        return row if 0 <= row < len(self.datasets) else None
+
+    # ----------------------------------------------------------- events ----
+
+    def on_add(self, event):
+        self.read_names()
+        multiple = getattr(wx, "DD_MULTIPLE", 0)
+        default = os.path.join(os.getcwd(), "fits")
+        dlg = wx.DirDialog(self, "Select fits folder(s) (or the folders holding them)",
+                           defaultPath=default if os.path.isdir(default) else os.getcwd(),
+                           style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST | multiple)
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        folders = dlg.GetPaths() if multiple and hasattr(dlg, "GetPaths") else [dlg.GetPath()]
+        dlg.Destroy()
+
+        problems = []
+        sources = {d.source for d in self.datasets}
+        for folder in folders:
+            label = make_unique_label(default_label(folder),
+                                      [d.label for d in self.datasets])
+            try:
+                dataset = ResidueDataset.from_folder(folder, label)
+            except (OSError, ValueError) as error:
+                problems.append("{}: {}".format(folder, error))
+                continue
+            if dataset.source in sources:
+                problems.append("{}: already added".format(folder))
+                continue
+            if not dataset.available():
+                problems.append("{}: holds no relaxation rates or hetNOEs (CPMG fits "
+                                "cannot be plotted here)".format(folder))
+                continue
+            if len(dataset.entries) == 0:
+                problems.append("{}: none of the peak names start with a residue number "
+                                "and type (e.g. 2QH-N or Q2H-N)".format(folder))
+                continue
+            self.datasets.append(dataset)
+            sources.add(dataset.source)
+
+        self.fill_grid(select=len(self.datasets) - 1)
+        if problems:
+            message(self, "Some folders were not added:\n\n" + "\n".join(problems))
+
+    def on_remove(self, event):
+        self.read_names()
+        row = self.find_selected_row()
+        if row is None:
+            return
+        del self.datasets[row]
+        self.fill_grid(select=min(row, len(self.datasets) - 1))
+
+    def on_move(self, step):
+        self.read_names()
+        row = self.find_selected_row()
+        if row is None or not 0 <= row + step < len(self.datasets):
+            return
+        d = self.datasets
+        d[row], d[row + step] = d[row + step], d[row]
+        self.fill_grid(select=row + step)
+
+    def on_ok(self, event):
+        self.read_names()
+        if len(self.datasets) == 0:
+            message(self, "Please add at least one fit folder (two or more to see the "
+                    "ratio plot).")
+            return
+        labels = [d.label for d in self.datasets]
+        if any(label == "" for label in labels):
+            message(self, "Every data set needs a name.")
+            return
+        if len(set(labels)) != len(labels):
+            message(self, "Every data set needs a different name.")
+            return
+        self.EndModal(wx.ID_OK)
