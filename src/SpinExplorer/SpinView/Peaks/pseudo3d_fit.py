@@ -10,6 +10,7 @@ import os
 import re
 import datetime
 import warnings
+import copy
 
 import numpy as np
 import wx
@@ -50,6 +51,16 @@ CPMG = "CPMG relaxation dispersion"
 # Units which may follow a value in a delay list (e.g. a Bruker vdlist)
 VALUE_UNITS = {"": 1.0, "s": 1.0, "m": 1e-3, "ms": 1e-3, "u": 1e-6, "us": 1e-6}
 
+# How the delays of a relaxation series are given
+DELAY_INPUT = "Delay list"
+COUNTER_INPUT = "Counter list \u00d7 loop duration"
+
+# Units the loop duration can be given in, with their size in seconds
+LOOP_UNITS = [("s", 1.0), ("ms", 1e-3), ("\u00b5s", 1e-6)]
+
+# How many changes to the peaks can be undone
+MAX_UNDO = 50
+
 
 class FitCancelled(Exception):
     """Raised when the user stops a fit from the progress dialog."""
@@ -82,6 +93,27 @@ def parse_value_list(text):
         values.append(float(match.group(1)) * VALUE_UNITS[unit])
 
     return np.array(values, dtype=float)
+
+def parse_counter_list(text):
+    """
+    The whole numbers of a counter list (e.g. a Bruker vclist), separated by
+    commas, semicolons, spaces or new lines. Anything after a # on a line is
+    ignored. Each counter is the number of times the relaxation loop is run.
+    """
+    lines = [line.split("#")[0] for line in str(text).splitlines()]
+    counters = []
+    for token in re.split(r"[\s,;]+", " ".join(lines).strip()):
+        if token == "":
+            continue
+        try:
+            value = float(token)
+        except ValueError:
+            raise ValueError("'{}' is not a whole number".format(token))
+        if not np.isfinite(value) or value < 0 or not value.is_integer():
+            raise ValueError("'{}' is not a whole number of loops".format(token))
+        counters.append(int(value))
+
+    return np.array(counters, dtype=int)
 
 
 def format_number(value, digits=4):
@@ -146,6 +178,83 @@ def save_figure(figure, folder, name):
         subfolder = os.path.join(folder, extension)
         os.makedirs(subfolder, exist_ok=True)
         figure.savefig(os.path.join(subfolder, name + "." + extension), dpi=150)
+
+
+def find_peaklist_labels(axis_labels, linewidths):
+    """
+    The column names of a saved 2D peaklist, the same as those written by the
+    2D Peak List window so that the file can be read there as well.
+    """
+    labels = [
+        "Peak name",
+        find_axis_column_label(axis_labels[0], 1),
+        find_axis_column_label(axis_labels[1], 2),
+        "Intensity",
+    ]
+    if linewidths:
+        labels += ["Linewidth 1 (Hz)", "Linewidth 1 (ppm)",
+                   "Linewidth 2 (Hz)", "Linewidth 2 (ppm)"]
+    return labels
+
+
+def write_2d_peaklist(path, names, shift1, shift2, intensities, axis_labels,
+                      linewidths=None):
+    """
+    Write a 2D peaklist in the format of the 2D Peak List window: a tab
+    separated header naming the columns, then one peak per line. Each entry of
+    linewidths is [Hz 1, ppm 1, Hz 2, ppm 2] or None for a peak which has not
+    been fitted; the linewidth columns are only written when a peak has them.
+    """
+    with_linewidths = linewidths is not None and any(lw is not None for lw in linewidths)
+
+    def text(value, style):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return "nan"
+        return style.format(value) if np.isfinite(value) else "nan"
+
+    with open(path, "w") as file:
+        file.write(" \t ".join(find_peaklist_labels(axis_labels, with_linewidths)) + "\n")
+        for i, name in enumerate(names):
+            # Names are split on white space when they are read back in
+            parts = [re.sub(r"\s+", "_", str(name)),
+                     text(shift1[i], "{:.6f}"),
+                     text(shift2[i], "{:.6f}"),
+                     text(intensities[i], "{:.6e}")]
+            if with_linewidths:
+                lw = linewidths[i] if linewidths[i] is not None else [np.nan] * 4
+                parts += [text(lw[0], "{:.4f}"), text(lw[1], "{:.6f}"),
+                          text(lw[2], "{:.4f}"), text(lw[3], "{:.6f}")]
+            file.write(" \t ".join(parts) + "\n")
+
+    return len(names)
+
+
+def peaks_match(a, b):
+    """
+    Whether two sets of peaks are the same (names, positions and linewidths).
+    nan linewidths count as equal, which a plain == would not do.
+    """
+    if a is None or b is None:
+        return False
+    if list(a.get("peak_name", [])) != list(b.get("peak_name", [])):
+        return False
+    for key in ["shift1", "shift2"]:
+        if not np.array_equal(np.asarray(a.get(key, []), float),
+                              np.asarray(b.get(key, []), float), equal_nan=True):
+            return False
+    lw_a = list(a.get("linewidths", [None] * len(a["peak_name"])))
+    lw_b = list(b.get("linewidths", [None] * len(b["peak_name"])))
+    if len(lw_a) != len(lw_b):
+        return False
+    for x, y in zip(lw_a, lw_b):
+        if (x is None) != (y is None):
+            return False
+        if x is not None and not np.array_equal(np.asarray(x, float), np.asarray(y, float),
+                                                equal_nan=True):
+            return False
+    return True
 
 
 def index_range(values, low, high):
@@ -780,7 +889,7 @@ class PseudoDimensionAnalysis:
     """Errors, exponential fits or R2,eff values for each fitted peak."""
 
     def __init__(self, mode, values, intensities, fit_errors, t_relax=None,
-                 plane_noise=None, bootstrap=None):
+                 plane_noise=None, bootstrap=None, counters=None, loop_duration=None):
         """
         bootstrap is None (covariance / propagated errors) or a dictionary
         {"samples": int, "method": one of BOOTSTRAP_METHODS, "seed": int or None}.
@@ -790,6 +899,9 @@ class PseudoDimensionAnalysis:
         self.intensities = np.asarray(intensities, dtype=float)
         self.t_relax = t_relax
         self.bootstrap = bootstrap
+        # Set when the delays were given as counter x loop duration
+        self.counters = None if counters is None else np.asarray(counters, dtype=int)
+        self.loop_duration = loop_duration
         self.groups = find_duplicate_groups(self.values)
 
         noise_usable = (
@@ -1131,6 +1243,17 @@ class Pseudo3DFitBore(wx.Frame):
         self.points = None
         self.result_windows = []
 
+        # The file the peaklist was loaded from or last saved as, and whether
+        # it has been changed since
+        self.peaklist_path = ""
+        self.unsaved_changes = False
+
+        # The peaks as they were last loaded or saved (None if never), and the
+        # earlier states of the peaks which can be gone back to
+        self.saved_peaks = None
+        self.undo_stack = []
+        self.move_original = {}
+
         # The peak mode which is on: None, "group" (select a group) or "move"
         self.mode = None
         self.move_start = None
@@ -1147,6 +1270,7 @@ class Pseudo3DFitBore(wx.Frame):
         self.canvas_bore.mpl_connect("button_press_event", self.on_press)
         self.canvas_bore.mpl_connect("motion_notify_event", self.on_motion)
         self.canvas_bore.mpl_connect("button_release_event", self.on_release)
+        self.canvas_bore.mpl_connect("key_press_event", self.on_key)
 
         self.draw_plane(reset_limits=True)
         self.draw_trace()
@@ -1162,6 +1286,9 @@ class Pseudo3DFitBore(wx.Frame):
 
         # Bind method to resize the window when the frame is resized
         self.Bind(wx.EVT_SIZE, self.OnSizeFrame)
+
+        # Offer to save a peaklist with unsaved changes when the window is closed
+        self.Bind(wx.EVT_CLOSE, self.OnClose)
 
     # ---------------------------------------------------- frame handling ----
 
@@ -1251,8 +1378,15 @@ class Pseudo3DFitBore(wx.Frame):
         self.threshold_box = wx.TextCtrl(box, value="10.0", size=(50, -1))
         pick = wx.Button(box, label="Pick peaks on shown plane")
         pick.Bind(wx.EVT_BUTTON, self.OnPickPeaks)
+        self.save_peaks_button = wx.Button(box, label="Save Peaklist As... (s)")
+        self.save_peaks_button.Bind(wx.EVT_BUTTON, lambda e: self.save_peaklist_as())
+        self.save_peaks_button.SetToolTip(
+            "Save the peaks as they are now (after moving, snapping or using the "
+            "fitted positions) into a new 2D peaklist file, in the same format as "
+            "the 2D Peak List window so that it can be loaded there or here again."
+        )
         for item in [load, self.peaklist_text, wx.StaticText(box, -1, "Threshold (%):"),
-                     self.threshold_box, pick]:
+                     self.threshold_box, pick, self.save_peaks_button]:
             row1.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
 
         self.group_toggle = wx.ToggleButton(box, label="Select Peak Group (g)")
@@ -1281,6 +1415,15 @@ class Pseudo3DFitBore(wx.Frame):
             "Move each selected peak to its nearest local maximum on the plane "
             "which is shown (the sum of all planes if that is shown)."
         )
+        remove = wx.Button(box, label="Remove Peaks (r)")
+        remove.Bind(wx.EVT_BUTTON, self.OnRemovePeaks)
+        remove.SetToolTip(
+            "Remove the selected peaks from the peaklist. Delete or backspace does "
+            "the same when the cursor is over the spectrum. This can be undone."
+        )
+        self.undo_button = wx.Button(box, label="Undo (u)")
+        self.undo_button.Bind(wx.EVT_BUTTON, self.OnUndo)
+        self.undo_button.Enable(False)
         clear = wx.Button(box, label="Clear selection")
         clear.Bind(wx.EVT_BUTTON, self.OnClearSelection)
         self.selection_text = wx.StaticText(box, -1, "0 selected", size=(80, -1))
@@ -1288,33 +1431,87 @@ class Pseudo3DFitBore(wx.Frame):
         fit_selected.Bind(wx.EVT_BUTTON, lambda e: self.run_fit(selected_only=True))
         fit_all = wx.Button(box, label="Fit all peaks")
         fit_all.Bind(wx.EVT_BUTTON, lambda e: self.run_fit(selected_only=False))
-        for item in [self.group_toggle, self.move_toggle, snap, clear,
-                     self.selection_text, fit_selected, fit_all]:
+        for item in [self.group_toggle, self.move_toggle, snap, remove, self.undo_button,
+                     clear, self.selection_text, fit_selected, fit_all]:
             row2.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
 
         peaks.Add(row1, 0, wx.ALIGN_CENTER_HORIZONTAL)
         peaks.Add(row2, 0, wx.ALIGN_CENTER_HORIZONTAL)
 
+        # # Pseudo dimension
+        # box = wx.StaticBox(p, -1, "Pseudo dimension (one value per plane, in the order of the data)")
+        # pseudo = wx.StaticBoxSizer(box, wx.HORIZONTAL)
+        # self.mode_choice = wx.Choice(box, choices=[RELAXATION, CPMG])
+        # self.mode_choice.SetSelection(0)
+        # self.mode_choice.Bind(wx.EVT_CHOICE, self.OnModeChoice)
+        # self.values_label = wx.StaticText(box, -1, "Delays (s):")
+        # self.values_box = wx.TextCtrl(box, value="", size=(380, -1))
+        # self.values_box.SetToolTip(
+        #     "Relaxation: the delay of each plane (units s, ms or us may be added). "
+        #     "CPMG: the CPMG frequency (Hz) of each plane, the first plane being the "
+        #     "reference without the relaxation delay. Repeated values are used to "
+        #     "estimate the intensity errors."
+        # )
+        # self.values_box.Bind(wx.EVT_TEXT, self.OnValuesChanged)
+        # load_values = wx.Button(box, label="Load list...")
+        # load_values.Bind(wx.EVT_BUTTON, self.OnLoadValues)
+        # self.t_relax_label = wx.StaticText(box, -1, "T relax (s):")
+        # self.t_relax_box = wx.TextCtrl(box, value="0.04", size=(60, -1))
+        # self.values_info = wx.StaticText(box, -1, "")
+
+        # for item in [self.mode_choice, self.values_label, self.values_box, load_values,
+        #                      self.t_relax_label, self.t_relax_box, self.values_info]:
+        #             pseudo.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
         # Pseudo dimension
         box = wx.StaticBox(p, -1, "Pseudo dimension (one value per plane, in the order of the data)")
-        pseudo = wx.StaticBoxSizer(box, wx.HORIZONTAL)
+        pseudo = wx.StaticBoxSizer(box, wx.VERTICAL)
+        pseudo_row1 = wx.BoxSizer(wx.HORIZONTAL)
+        pseudo_row2 = wx.BoxSizer(wx.HORIZONTAL)
+
         self.mode_choice = wx.Choice(box, choices=[RELAXATION, CPMG])
         self.mode_choice.SetSelection(0)
         self.mode_choice.Bind(wx.EVT_CHOICE, self.OnModeChoice)
-        self.values_label = wx.StaticText(box, -1, "Delays (s):")
-        self.values_box = wx.TextCtrl(box, value="", size=(380, -1))
-        self.values_box.SetToolTip(
-            "Relaxation: the delay of each plane (units s, ms or us may be added). "
-            "CPMG: the CPMG frequency (Hz) of each plane, the first plane being the "
-            "reference without the relaxation delay. Repeated values are used to "
-            "estimate the intensity errors."
+
+        self.input_choice = wx.Choice(box, choices=[DELAY_INPUT, COUNTER_INPUT])
+        self.input_choice.SetSelection(0)
+        self.input_choice.Bind(wx.EVT_CHOICE, self.OnModeChoice)
+        self.input_choice.SetToolTip(
+            "Delay list: the relaxation delay of each plane.\n"
+            "Counter list \u00d7 loop duration: the number of times the relaxation "
+            "loop is run in each plane (e.g. a Bruker vclist), with the delay of "
+            "each plane being its counter multiplied by the loop duration."
         )
+
+        self.values_label = wx.StaticText(box, -1, "Delays (s):", size=(150, -1))
+        self.values_box = wx.TextCtrl(box, value="", size=(380, -1))
         self.values_box.Bind(wx.EVT_TEXT, self.OnValuesChanged)
-        load_values = wx.Button(box, label="Load list...")
-        load_values.Bind(wx.EVT_BUTTON, self.OnLoadValues)
+        self.load_values_button = wx.Button(box, label="Load list...")
+        self.load_values_button.Bind(wx.EVT_BUTTON, self.OnLoadValues)
+
+        self.loop_label = wx.StaticText(box, -1, "Loop duration:")
+        self.loop_box = wx.TextCtrl(box, value="", size=(70, -1))
+        self.loop_box.Bind(wx.EVT_TEXT, self.OnValuesChanged)
+        self.loop_box.SetToolTip(
+            "The duration of one pass of the relaxation loop, e.g. for a CPMG-based "
+            "T2 loop the total length of one loop of echoes and pulses."
+        )
+        self.loop_units = wx.Choice(box, choices=[name for name, size in LOOP_UNITS])
+        self.loop_units.SetSelection(1)  # ms
+        self.loop_units.Bind(wx.EVT_CHOICE, self.OnValuesChanged)
+
         self.t_relax_label = wx.StaticText(box, -1, "T relax (s):")
         self.t_relax_box = wx.TextCtrl(box, value="0.04", size=(60, -1))
         self.values_info = wx.StaticText(box, -1, "")
+
+        for item in [self.mode_choice, self.input_choice, self.values_label,
+                     self.values_box, self.load_values_button]:
+            pseudo_row1.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        for item in [self.loop_label, self.loop_box, self.loop_units,
+                     self.t_relax_label, self.t_relax_box, self.values_info]:
+            pseudo_row2.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        pseudo.Add(pseudo_row1, 0, wx.ALIGN_CENTER_HORIZONTAL)
+        pseudo.Add(pseudo_row2, 0, wx.ALIGN_CENTER_HORIZONTAL)
 
 
         # Errors of the rates
@@ -1349,12 +1546,6 @@ class Pseudo3DFitBore(wx.Frame):
             errors.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
 
 
-
-
-        for item in [self.mode_choice, self.values_label, self.values_box, load_values,
-                     self.t_relax_label, self.t_relax_box, self.values_info]:
-            pseudo.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
-
         for sizer in [display, peaks, pseudo, errors]:
             self.bore_sizer.Add(sizer, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.ALL, 3)
         self.main_sizer.Add(self.bore_sizer, 0, wx.ALIGN_CENTER_HORIZONTAL)
@@ -1363,15 +1554,16 @@ class Pseudo3DFitBore(wx.Frame):
 
     def make_shortcuts(self):
         """Cmd+key on a Mac, Ctrl+key elsewhere (wx.ACCEL_CTRL is Cmd on a Mac)."""
-        id_group, id_move, id_snap = wx.NewIdRef(), wx.NewIdRef(), wx.NewIdRef()
-        self.SetAcceleratorTable(wx.AcceleratorTable([
-            (wx.ACCEL_CTRL, ord("G"), id_group),
-            (wx.ACCEL_CTRL, ord("M"), id_move),
-            (wx.ACCEL_CTRL, ord("K"), id_snap),
-        ]))
-        self.Bind(wx.EVT_MENU, lambda e: self.toggle_mode("group"), id=id_group)
-        self.Bind(wx.EVT_MENU, lambda e: self.toggle_mode("move"), id=id_move)
-        self.Bind(wx.EVT_MENU, self.OnSnapToMaximum, id=id_snap)
+        ids = {key: wx.NewIdRef() for key in "GMKSRU"}
+        self.SetAcceleratorTable(wx.AcceleratorTable(
+            [(wx.ACCEL_CTRL, ord(key), ids[key]) for key in ids]
+        ))
+        self.Bind(wx.EVT_MENU, lambda e: self.toggle_mode("group"), id=ids["G"])
+        self.Bind(wx.EVT_MENU, lambda e: self.toggle_mode("move"), id=ids["M"])
+        self.Bind(wx.EVT_MENU, self.OnSnapToMaximum, id=ids["K"])
+        self.Bind(wx.EVT_MENU, lambda e: self.save_peaklist_as(), id=ids["S"])
+        self.Bind(wx.EVT_MENU, self.OnRemovePeaks, id=ids["R"])
+        self.Bind(wx.EVT_MENU, self.OnUndo, id=ids["U"])
 
     # ------------------------------------------------------- peak modes ----
 
@@ -1407,6 +1599,7 @@ class Pseudo3DFitBore(wx.Frame):
             message(self, "There are no peaks selected. Please select a peak or a group "
                     "of peaks and try again.")
             return
+        self.push_undo()
         plane = self.find_shown_plane()
         x, y = self.find_axes()
         for index in self.selected_indexes:
@@ -1418,17 +1611,20 @@ class Pseudo3DFitBore(wx.Frame):
         if len(self.selected_indexes) == 1:
             index = self.selected_indexes[0]
             self.cross_position = (self.peaks["shift1"][index], self.peaks["shift2"][index])
+        self.mark_changed()
         self.draw_plane()
         self.draw_trace()
 
     def start_move(self, event):
         if len(self.selected_indexes) == 0:
             return
+        self.push_undo()
         self.move_start = (event.xdata, event.ydata)
-        self.move_initial = {
+        self.move_original = {
             i: (self.peaks["shift1"][i], self.peaks["shift2"][i])
             for i in self.selected_indexes
         }
+        self.move_initial = dict(self.move_original)
         if len(self.selected_indexes) == 1:
             # A single peak goes to where the spectrum was clicked
             self.move_initial[self.selected_indexes[0]] = self.move_start
@@ -1458,6 +1654,16 @@ class Pseudo3DFitBore(wx.Frame):
         if len(self.selected_indexes) == 1:
             index = self.selected_indexes[0]
             self.cross_position = (self.peaks["shift1"][index], self.peaks["shift2"][index])
+        moved = any(
+            (self.peaks["shift1"][i], self.peaks["shift2"][i]) != start
+            for i, start in self.move_original.items()
+        )
+        if moved:
+            self.mark_changed()
+        elif len(self.undo_stack) > 0:
+            # Nothing moved, so there is nothing to undo
+            self.undo_stack.pop()
+            self.update_undo_button()
         self.draw_plane()
         self.draw_trace()
         return True
@@ -1499,21 +1705,81 @@ class Pseudo3DFitBore(wx.Frame):
     def find_mode(self):
         return self.mode_choice.GetStringSelection()
 
-    def read_values(self, quiet=True):
-        nz = self.find_plane_count()
+    # def read_values(self, quiet=True):
+    #     nz = self.find_plane_count()
+    #     try:
+    #         values = parse_value_list(self.values_box.GetValue())
+    #     except ValueError as error:
+    #         if not quiet:
+    #             message(self, "The list of values could not be read: {}.".format(error))
+    #         return None
+    #     if len(values) != nz:
+    #         if not quiet:
+    #             message(self, "{} values have been given but the data has {} planes. "
+    #                     "Please give one value per plane, in the order of the data."
+    #                     .format(len(values), nz))
+    #         return None
+    #     return values
+
+    def find_input_type(self):
+        """How the values are given. CPMG frequencies are always given directly."""
+        if self.find_mode() != RELAXATION:
+            return DELAY_INPUT
+        return self.input_choice.GetStringSelection()
+
+    def read_loop_duration(self, quiet=True):
+        """The loop duration in seconds, or None if it has not been given properly."""
         try:
-            values = parse_value_list(self.values_box.GetValue())
+            value = float(self.loop_box.GetValue())
+        except ValueError:
+            value = np.nan
+        if not np.isfinite(value) or value <= 0:
+            if not quiet:
+                message(self, "Please give the duration of one relaxation loop as a "
+                        "number greater than zero.")
+            return None
+        return value * LOOP_UNITS[self.loop_units.GetSelection()][1]
+
+    def parse_list(self, text):
+        """The entries of the list box, as counters or as values."""
+        if self.find_input_type() == COUNTER_INPUT:
+            return parse_counter_list(text)
+        return parse_value_list(text)
+
+    def read_pseudo_values(self, quiet=True):
+        """
+        The value of each plane (delays in s or CPMG frequencies in Hz), with
+        the counters and loop duration when the delays were given that way, as
+        {"values", "counters", "loop_duration"}. None if anything is wrong.
+        """
+        nz = self.find_plane_count()
+        counter_mode = self.find_input_type() == COUNTER_INPUT
+        try:
+            entries = self.parse_list(self.values_box.GetValue())
         except ValueError as error:
             if not quiet:
-                message(self, "The list of values could not be read: {}.".format(error))
+                message(self, "The list could not be read: {}.".format(error))
             return None
-        if len(values) != nz:
+        if len(entries) != nz:
             if not quiet:
-                message(self, "{} values have been given but the data has {} planes. "
-                        "Please give one value per plane, in the order of the data."
-                        .format(len(values), nz))
+                message(self, "{} {} have been given but the data has {} planes. Please "
+                        "give one per plane, in the order of the data.".format(
+                            len(entries), "counters" if counter_mode else "values", nz))
             return None
-        return values
+
+        if not counter_mode:
+            return {"values": np.asarray(entries, dtype=float), "counters": None,
+                    "loop_duration": None}
+
+        loop = self.read_loop_duration(quiet)
+        if loop is None:
+            return None
+        return {"values": entries.astype(float) * loop, "counters": entries,
+                "loop_duration": loop}
+
+    def read_values(self, quiet=True):
+        pseudo = self.read_pseudo_values(quiet)
+        return None if pseudo is None else pseudo["values"]
 
     def read_t_relax(self):
         try:
@@ -1683,36 +1949,123 @@ class Pseudo3DFitBore(wx.Frame):
         self.x_val = 10 ** float(self.contour_slider.GetValue())
         self.draw_plane()
 
+    # def OnModeChoice(self, event):
+    #     cpmg = self.find_mode() == CPMG
+    #     self.values_label.SetLabel("CPMG frequencies (Hz):" if cpmg else "Delays (s):")
+    #     self.t_relax_label.Enable(cpmg)
+    #     self.t_relax_box.Enable(cpmg)
+    #     self.panel_bore.Layout()
+    #     if event is not None:
+    #         self.draw_trace()
+
+    # def OnValuesChanged(self, event):
+    #     nz = self.find_plane_count()
+    #     try:
+    #         values = parse_value_list(self.values_box.GetValue())
+    #         count = len(values)
+    #         repeats = len(find_duplicate_groups(values)) if count == nz else 0
+    #         text = "{} of {} values".format(count, nz)
+    #         if count == nz:
+    #             text += ", {} repeated value{}".format(repeats, "" if repeats == 1 else "s")
+    #         colour = wx.Colour(0, 120, 0) if count == nz else wx.Colour(180, 0, 0)
+    #     except ValueError:
+    #         text, colour = "The list cannot be read", wx.Colour(180, 0, 0)
+    #     self.values_info.SetLabel(text)
+    #     self.values_info.SetForegroundColour(colour)
+    #     self.panel_bore.Layout()
+    #     if event is not None and hasattr(self, "ax_trace"):
+    #         self.draw_trace()
+
+    # def OnLoadValues(self, event):
+    #     dlg = wx.FileDialog(self, "Select the list of delays / CPMG frequencies",
+    #                         style=wx.FD_OPEN)
+    #     dlg.SetDirectory(os.getcwd())
+    #     if dlg.ShowModal() != wx.ID_OK:
+    #         dlg.Destroy()
+    #         return
+    #     path = dlg.GetPath()
+    #     dlg.Destroy()
+    #     try:
+    #         with open(path) as file:
+    #             values = parse_value_list(file.read())
+    #     except (OSError, ValueError) as error:
+    #         message(self, "The list could not be read ({}).".format(error))
+    #         return
+    #     self.values_box.SetValue(", ".join("{:g}".format(v) for v in values))
+
     def OnModeChoice(self, event):
-        cpmg = self.find_mode() == CPMG
-        self.values_label.SetLabel("CPMG frequencies (Hz):" if cpmg else "Delays (s):")
-        self.t_relax_label.Enable(cpmg)
-        self.t_relax_box.Enable(cpmg)
+        relaxation = self.find_mode() == RELAXATION
+        counter_mode = self.find_input_type() == COUNTER_INPUT
+
+        self.input_choice.Enable(relaxation)
+        for item in [self.loop_label, self.loop_box, self.loop_units]:
+            item.Enable(relaxation and counter_mode)
+        self.t_relax_label.Enable(not relaxation)
+        self.t_relax_box.Enable(not relaxation)
+
+        if not relaxation:
+            self.values_label.SetLabel("CPMG frequencies (Hz):")
+            self.values_box.SetToolTip(
+                "The CPMG frequency (Hz) of each plane, the first plane being the "
+                "reference without the relaxation delay. Repeated values are used to "
+                "estimate the intensity errors.")
+        elif counter_mode:
+            self.values_label.SetLabel("Counters:")
+            self.values_box.SetToolTip(
+                "The number of relaxation loops in each plane (e.g. a Bruker vclist). "
+                "The delay of each plane is its counter multiplied by the loop "
+                "duration. Repeated counters are used to estimate the intensity errors.")
+        else:
+            self.values_label.SetLabel("Delays (s):")
+            self.values_box.SetToolTip(
+                "The delay of each plane (units s, ms or us may be added, as in a "
+                "Bruker vdlist). Repeated values are used to estimate the intensity "
+                "errors.")
+
+        self.OnValuesChanged(None)
         self.panel_bore.Layout()
         if event is not None:
             self.draw_trace()
 
     def OnValuesChanged(self, event):
         nz = self.find_plane_count()
+        counter_mode = self.find_input_type() == COUNTER_INPUT
+        tooltip = ""
+        ok = False
         try:
-            values = parse_value_list(self.values_box.GetValue())
-            count = len(values)
-            repeats = len(find_duplicate_groups(values)) if count == nz else 0
-            text = "{} of {} values".format(count, nz)
-            if count == nz:
+            entries = self.parse_list(self.values_box.GetValue())
+        except ValueError as error:
+            text = "The list cannot be read ({})".format(error)
+        else:
+            count = len(entries)
+            text = "{} of {} {}".format(count, nz, "counters" if counter_mode else "values")
+            ok = count == nz
+            values = np.asarray(entries, dtype=float)
+            if ok and counter_mode:
+                loop = self.read_loop_duration(quiet=True)
+                if loop is None:
+                    text += ", give the loop duration"
+                    ok = False
+                else:
+                    values = values * loop
+                    text += ", delays {:g} to {:g} s".format(values.min(), values.max())
+                    tooltip = "Delays (s): " + ", ".join("{:g}".format(v) for v in values)
+            if ok:
+                repeats = len(find_duplicate_groups(values))
                 text += ", {} repeated value{}".format(repeats, "" if repeats == 1 else "s")
-            colour = wx.Colour(0, 120, 0) if count == nz else wx.Colour(180, 0, 0)
-        except ValueError:
-            text, colour = "The list cannot be read", wx.Colour(180, 0, 0)
+
         self.values_info.SetLabel(text)
-        self.values_info.SetForegroundColour(colour)
+        self.values_info.SetToolTip(tooltip)
+        self.values_info.SetForegroundColour(wx.Colour(0, 120, 0) if ok else wx.Colour(180, 0, 0))
         self.panel_bore.Layout()
         if event is not None and hasattr(self, "ax_trace"):
             self.draw_trace()
 
     def OnLoadValues(self, event):
-        dlg = wx.FileDialog(self, "Select the list of delays / CPMG frequencies",
-                            style=wx.FD_OPEN)
+        counter_mode = self.find_input_type() == COUNTER_INPUT
+        title = ("Select the counter list (e.g. vclist)" if counter_mode
+                 else "Select the list of delays / CPMG frequencies")
+        dlg = wx.FileDialog(self, title, style=wx.FD_OPEN)
         dlg.SetDirectory(os.getcwd())
         if dlg.ShowModal() != wx.ID_OK:
             dlg.Destroy()
@@ -1721,11 +2074,14 @@ class Pseudo3DFitBore(wx.Frame):
         dlg.Destroy()
         try:
             with open(path) as file:
-                values = parse_value_list(file.read())
+                entries = self.parse_list(file.read())
         except (OSError, ValueError) as error:
             message(self, "The list could not be read ({}).".format(error))
             return
-        self.values_box.SetValue(", ".join("{:g}".format(v) for v in values))
+        if counter_mode:
+            self.values_box.SetValue(", ".join(str(int(v)) for v in entries))
+        else:
+            self.values_box.SetValue(", ".join("{:g}".format(v) for v in entries))
 
     def find_clicked_peak(self, event):
         """The peak under the cursor (the closest on screen), or None."""
@@ -1812,7 +2168,7 @@ class Pseudo3DFitBore(wx.Frame):
 
     # ------------------------------------------------------------- peaks ----
 
-    def set_peaks(self, names, shift1, shift2, source):
+    def set_peaks(self, names, shift1, shift2, source, linewidths=None, path="", saved=False):
         x, y = self.find_axes()
 
         def fraction_inside(values, axis):
@@ -1821,23 +2177,38 @@ class Pseudo3DFitBore(wx.Frame):
 
         straight = fraction_inside(shift1, x) + fraction_inside(shift2, y)
         swapped = fraction_inside(shift2, x) + fraction_inside(shift1, y)
+        if linewidths is None:
+            linewidths = [None] * len(names)
         if swapped > straight:
             shift1, shift2 = shift2, shift1
+            # The linewidths swap dimension along with the shifts
+            linewidths = [None if lw is None else [lw[2], lw[3], lw[0], lw[1]]
+                          for lw in linewidths]
         if max(straight, swapped) == 0:
             message(self, "None of the peaks lie within the spectrum. They have been "
                     "loaded anyway, please check the peaklist and data orientation.")
 
+        if len(self.peaks["peak_name"]) > 0:
+            # The peaks which are being replaced can be brought back with undo
+            self.push_undo()
+
         self.peaks = {"peak_name": list(names), "shift1": [float(v) for v in shift1],
-                      "shift2": [float(v) for v in shift2]}
+                      "shift2": [float(v) for v in shift2], "linewidths": list(linewidths)}
         self.peaklist_file = source
+        self.peaklist_path = os.path.abspath(path) if path else ""
+        self.saved_peaks = copy.deepcopy(self.peaks) if saved else None
         self.selected_region = None
         self.selected_indexes = []
         self.set_mode(None)
-        self.peaklist_text.SetLabel("{} peaks ({})".format(len(names), os.path.basename(source)))
-        self.panel_bore.Layout()
+        self.refresh_saved_state()
         self.draw_plane()
 
     def OnLoadPeaklist(self, event):
+        if self.unsaved_changes and len(self.peaks["peak_name"]) > 0:
+            if message(self, "The current peaks have unsaved changes which will be lost. "
+                       "Load another peaklist anyway?", style=wx.YES_NO) != wx.ID_YES:
+                return
+
         dlg = wx.FileDialog(self, "Select the 2D peaklist", style=wx.FD_OPEN)
         dlg.SetDirectory(os.getcwd())
         if dlg.ShowModal() != wx.ID_OK:
@@ -1846,7 +2217,7 @@ class Pseudo3DFitBore(wx.Frame):
         path = dlg.GetPath()
         dlg.Destroy()
 
-        names, shift1, shift2 = [], [], []
+        names, shift1, shift2, linewidths = [], [], [], []
         try:
             with open(path) as file:
                 for line in file:
@@ -1860,13 +2231,26 @@ class Pseudo3DFitBore(wx.Frame):
                     names.append(parts[0])
                     shift1.append(a)
                     shift2.append(b)
+
+                    # Linewidths (Hz 1, ppm 1, Hz 2, ppm 2) after the intensity,
+                    # as written by the 2D Peak List window and by this window
+                    lw = None
+                    if len(parts) >= 8:
+                        try:
+                            values = [float(v) for v in parts[4:8]]
+                            if any(np.isfinite(values)):
+                                lw = values
+                        except ValueError:
+                            lw = None
+                    linewidths.append(lw)
         except OSError as error:
             message(self, "The peaklist could not be read ({}).".format(error))
             return
         if len(names) == 0:
             message(self, "No peaks could be read from {}.".format(path))
             return
-        self.set_peaks(names, shift1, shift2, path)
+        self.set_peaks(names, shift1, shift2, path, linewidths=linewidths,
+                       path=path, saved=True)
 
     def OnPickPeaks(self, event):
         if len(self.peaks["peak_name"]) > 0:
@@ -1888,19 +2272,261 @@ class Pseudo3DFitBore(wx.Frame):
         shift1 = [x[int(round(v))] for v in picked["Y_AXIS"]]
         shift2 = [y[int(round(v))] for v in picked["X_AXIS"]]
         names = [str(i + 1) for i in range(len(shift1))]
-        self.set_peaks(names, shift1, shift2, "picked on " + self.view_choice.GetStringSelection())
+        self.set_peaks(names, shift1, shift2,
+                       "picked on " + self.view_choice.GetStringSelection(), saved=False)
 
     def apply_fitted_positions(self, result):
-        updated = 0
+        """
+        Move the peaks to their fitted positions and keep their fitted
+        linewidths (Hz and ppm), so that both are saved with the peaklist.
+        Peaks are found by name if the peaklist has changed since the fit.
+        """
+        hz_per_ppm = self.find_hz_per_ppm()
+        names = self.peaks["peak_name"]
+        self.peaks.setdefault("linewidths", [None] * len(names))
+
+        changes = []
         for n, index in enumerate(result.peak_indexes):
             if not (np.isfinite(result.shift1[n]) and np.isfinite(result.shift2[n])):
                 continue
-            if index < len(self.peaks["peak_name"]) and self.peaks["peak_name"][index] == result.names[n]:
-                self.peaks["shift1"][index] = float(result.shift1[n])
-                self.peaks["shift2"][index] = float(result.shift2[n])
-                updated += 1
+            if not (index < len(names) and names[index] == result.names[n]):
+                if result.names[n] not in names:
+                    continue  # removed since the fit
+                index = names.index(result.names[n])
+            changes.append((index, n))
+
+        if len(changes) == 0:
+            return 0
+
+        self.push_undo()
+        for index, n in changes:
+            self.peaks["shift1"][index] = float(result.shift1[n])
+            self.peaks["shift2"][index] = float(result.shift2[n])
+            ppm1 = FWHM_FACTOR * float(result.sigma1[n])
+            ppm2 = FWHM_FACTOR * float(result.sigma2[n])
+            hz1 = ppm1 * hz_per_ppm[0] if hz_per_ppm[0] is not None else np.nan
+            hz2 = ppm2 * hz_per_ppm[1] if hz_per_ppm[1] is not None else np.nan
+            self.peaks["linewidths"][index] = [hz1, ppm1, hz2, ppm2]
+
+        self.mark_changed()
         self.draw_plane()
-        return updated
+        return len(changes)
+
+    # ------------------------------------------------- undo and removal ----
+
+    def snapshot(self):
+        """Everything which an undo puts back."""
+        return {
+            "peaks": copy.deepcopy(self.peaks),
+            "peaklist_file": self.peaklist_file,
+            "peaklist_path": self.peaklist_path,
+            "saved_peaks": copy.deepcopy(self.saved_peaks),
+            "selected_indexes": list(self.selected_indexes),
+            "selected_region": copy.deepcopy(self.selected_region),
+        }
+
+    def push_undo(self):
+        """Remember the peaks as they are, before they are changed."""
+        self.undo_stack.append(self.snapshot())
+        if len(self.undo_stack) > MAX_UNDO:
+            self.undo_stack.pop(0)
+        self.update_undo_button()
+
+    def update_undo_button(self):
+        try:
+            self.undo_button.Enable(len(self.undo_stack) > 0)
+            self.undo_button.SetToolTip(
+                "Undo the last change to the peaks ({} change{} can be undone)".format(
+                    len(self.undo_stack), "" if len(self.undo_stack) == 1 else "s"))
+        except (RuntimeError, AttributeError):
+            pass
+
+    def refresh_saved_state(self):
+        """The peaks have unsaved changes when they differ from the last saved state."""
+        self.unsaved_changes = (len(self.peaks["peak_name"]) > 0
+                                and not peaks_match(self.peaks, self.saved_peaks))
+        self.update_peaklist_text()
+
+    def mark_changed(self):
+        self.refresh_saved_state()
+
+    def OnUndo(self, event):
+        if self.move_start is not None:
+            # A drag is still going on
+            return
+        if len(self.undo_stack) == 0:
+            wx.Bell()
+            return
+        state = self.undo_stack.pop()
+        self.peaks = state["peaks"]
+        self.peaklist_file = state["peaklist_file"]
+        self.peaklist_path = state["peaklist_path"]
+        self.saved_peaks = state["saved_peaks"]
+        number = len(self.peaks["peak_name"])
+        self.selected_indexes = [i for i in state["selected_indexes"] if i < number]
+        self.selected_region = state["selected_region"]
+        if self.mode == "move" and len(self.selected_indexes) == 0:
+            self.set_mode(None)
+        self.update_undo_button()
+        self.refresh_saved_state()
+        self.draw_plane()
+        self.draw_trace()
+
+    def OnRemovePeaks(self, event):
+        if self.move_start is not None:
+            return
+        if len(self.selected_indexes) == 0:
+            message(self, "There are no peaks selected. Please select a peak (click it) or "
+                    "a group of peaks (Select Peak Group) and try again.")
+            return
+
+        self.push_undo()
+        remove = set(self.selected_indexes)
+        keep = [i for i in range(len(self.peaks["peak_name"])) if i not in remove]
+        self.peaks.setdefault("linewidths", [None] * len(self.peaks["peak_name"]))
+        for key in ["peak_name", "shift1", "shift2", "linewidths"]:
+            self.peaks[key] = [self.peaks[key][i] for i in keep]
+
+        self.selected_indexes = []
+        self.selected_region = None
+        if self.mode == "move":
+            self.set_mode(None)
+        self.refresh_saved_state()
+        self.draw_plane()
+        self.draw_trace()
+
+    def on_key(self, event):
+        """Delete or backspace over the spectrum removes the selected peaks."""
+        if event.key in ["delete", "backspace"] and len(self.selected_indexes) > 0:
+            self.OnRemovePeaks(None)
+
+    # ------------------------------------------------------ saving peaks ----
+
+    def update_peaklist_text(self):
+        number = len(self.peaks["peak_name"])
+        if number == 0:
+            text = "No peaks"
+        else:
+            source = os.path.basename(self.peaklist_file) if self.peaklist_file else "unsaved"
+            text = "{} peaks ({}){}".format(number, source, " *" if self.unsaved_changes else "")
+        self.peaklist_text.SetLabel(text)
+        self.peaklist_text.SetToolTip(
+            "Unsaved changes, use Save Peaklist As to keep them" if self.unsaved_changes
+            else (self.peaklist_path or ""))
+        self.panel_bore.Layout()
+
+
+    def find_peak_intensities(self, plane):
+        """The intensity of the data at each peak position in one plane."""
+        data = self.find_data()
+        x, y = self.find_axes()
+        intensities = []
+        for a, b in zip(self.peaks["shift1"], self.peaks["shift2"]):
+            i = int(np.argmin(np.abs(x - a)))
+            j = int(np.argmin(np.abs(y - b)))
+            intensities.append(float(np.real(data[plane][i, j])))
+        return intensities
+
+    def choose_intensity_plane(self):
+        """Ask which plane the intensities are read from (None if cancelled)."""
+        nz = self.find_plane_count()
+        if nz == 1:
+            return 0
+        values = self.read_values(quiet=True)
+        unit = "s" if self.find_mode() == RELAXATION else "Hz"
+        choices = []
+        for z in range(nz):
+            text = "Plane {}".format(z + 1)
+            if values is not None:
+                text += " ({:g} {})".format(values[z], unit)
+            choices.append(text)
+
+        dlg = wx.SingleChoiceDialog(
+            self, "Which plane should the intensities in the peaklist be read from?",
+            "Peaklist intensities", choices)
+        dlg.SetSelection(max(self.view_choice.GetSelection() - 1, 0))
+        plane = dlg.GetSelection() if dlg.ShowModal() == wx.ID_OK else None
+        dlg.Destroy()
+        return plane
+
+    def find_default_save_name(self):
+        """A folder and a file name which do not overwrite the original peaklist."""
+        if self.peaklist_path:
+            folder = os.path.dirname(self.peaklist_path)
+            stem, extension = os.path.splitext(os.path.basename(self.peaklist_path))
+            if not stem.endswith("_pseudo3d"):
+                stem += "_pseudo3d"
+            return folder, stem + (extension or ".list")
+        return os.getcwd(), "pseudo3d_peaks.list"
+
+    def save_peaklist_as(self):
+        """
+        Save the peaks as they are now into a new peaklist file, returning
+        whether they were saved.
+        """
+        if len(self.peaks["peak_name"]) == 0:
+            message(self, "There are no peaks to save. Please load or pick peaks first.")
+            return False
+
+        # A peak being dragged is finished before it is saved
+        if self.move_start is not None:
+            self.move_start = None
+
+        plane = self.choose_intensity_plane()
+        if plane is None:
+            return False
+
+        folder, name = self.find_default_save_name()
+        dlg = wx.FileDialog(
+            self, "Save the peaklist as",
+            wildcard="Peaklists (*.list;*.tab;*.txt)|*.list;*.tab;*.txt|All files (*.*)|*.*",
+            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT)
+        dlg.SetDirectory(folder)
+        dlg.SetFilename(name)
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return False
+        path = dlg.GetPath()
+        dlg.Destroy()
+
+        if path == "" or os.path.isdir(path):
+            message(self, "No name was given for the peaklist, so it has not been saved.")
+            return False
+
+        try:
+            number = write_2d_peaklist(
+                path, self.peaks["peak_name"], self.peaks["shift1"], self.peaks["shift2"],
+                self.find_peak_intensities(plane), self.find_axis_labels(),
+                self.peaks.get("linewidths"))
+        except OSError as error:
+            message(self, "The peaklist could not be saved as {} ({}).".format(path, error))
+            return False
+
+        self.peaklist_path = os.path.abspath(path)
+        self.peaklist_file = self.peaklist_path
+        self.saved_peaks = copy.deepcopy(self.peaks)
+        self.refresh_saved_state()
+        self.draw_plane()
+
+        fitted = sum(lw is not None for lw in self.peaks.get("linewidths", []))
+        text = "{} peaks have been saved as {} with the intensities of plane {}.".format(
+            number, path, plane + 1)
+        if fitted > 0:
+            text += " {} of them have fitted linewidths.".format(fitted)
+        message(self, text)
+        return True
+
+    def OnClose(self, event):
+        if self.unsaved_changes and len(self.peaks["peak_name"]) > 0:
+            result = message(
+                self, "The peaks have changes which have not been saved. Would you like "
+                "to save them as a peaklist before closing?",
+                style=wx.YES_NO | wx.CANCEL | wx.ICON_QUESTION)
+            if result == wx.ID_CANCEL or (result == wx.ID_YES and not self.save_peaklist_as()):
+                if event.CanVeto():
+                    event.Veto()
+                    return
+        event.Skip()
 
     # --------------------------------------------------------------- fit ----
 
@@ -1920,9 +2546,10 @@ class Pseudo3DFitBore(wx.Frame):
             region = None
 
         mode = self.find_mode()
-        values = self.read_values(quiet=False)
-        if values is None:
+        pseudo = self.read_pseudo_values(quiet=False)
+        if pseudo is None:
             return
+        values = pseudo["values"]
         t_relax = None
         if mode == CPMG:
             t_relax = self.read_t_relax()
@@ -1965,10 +2592,17 @@ class Pseudo3DFitBore(wx.Frame):
         # analysis = PseudoDimensionAnalysis(mode, values, result.intensities,
         #                                    result.fit_errors, t_relax, result.plane_noise)
 
+        # with wx.BusyCursor():
+        #     analysis = PseudoDimensionAnalysis(mode, values, result.intensities,
+        #                                        result.fit_errors, t_relax,
+        #                                        result.plane_noise, bootstrap)
+
         with wx.BusyCursor():
             analysis = PseudoDimensionAnalysis(mode, values, result.intensities,
                                                result.fit_errors, t_relax,
-                                               result.plane_noise, bootstrap)
+                                               result.plane_noise, bootstrap,
+                                               counters=pseudo["counters"],
+                                               loop_duration=pseudo["loop_duration"])
 
         window = Pseudo3DFitWindow(
             self, result, analysis, self.find_hz_per_ppm(), self.find_axis_labels(),
@@ -2194,10 +2828,25 @@ class Pseudo3DFitWindow(wx.Frame):
 
     # ----------------------------------------------------------- drawing ----
 
+    # def find_plane_text(self, plane):
+    #     value = self.analysis.values[plane]
+    #     if self.analysis.mode == RELAXATION:
+    #         text = "delay = {:g} s".format(value)
+    #     else:
+    #         text = "\u03bd CPMG = {:g} Hz".format(value)
+    #         if self.analysis.r2eff and plane in self.analysis.r2eff[0]["reference"]:
+    #             text += " (reference I0)"
+    #     return "Plane {}/{}: {}".format(plane + 1, self.nz, text)
+
     def find_plane_text(self, plane):
         value = self.analysis.values[plane]
         if self.analysis.mode == RELAXATION:
-            text = "delay = {:g} s".format(value)
+            if self.analysis.counters is not None:
+                text = "counter {} \u00d7 {:g} ms = {:g} s".format(
+                    int(self.analysis.counters[plane]),
+                    self.analysis.loop_duration * 1e3, value)
+            else:
+                text = "delay = {:g} s".format(value)
         else:
             text = "\u03bd CPMG = {:g} Hz".format(value)
             if self.analysis.r2eff and plane in self.analysis.r2eff[0]["reference"]:
@@ -2419,8 +3068,9 @@ class Pseudo3DFitWindow(wx.Frame):
         except RuntimeError:
             message(self, "The pseudo-3D window has been closed.")
             return
-        message(self, "The positions of {} peaks in the pseudo-3D window have been "
-                "updated to the fitted positions.".format(updated))
+        message(self, "The positions and linewidths of {} peaks in the pseudo-3D window "
+                "have been updated to the fitted values. Use Save Peaklist As (Cmd/Ctrl+S) "
+                "in that window to keep them in a peaklist file.".format(updated))
 
     # -------------------------------------------------------------- save ----
 
@@ -2460,6 +3110,11 @@ class Pseudo3DFitWindow(wx.Frame):
             "# Analysis: {}".format(analysis.mode),
             "# Values (one per plane): {}".format(", ".join("{:g}".format(v) for v in analysis.values)),
         ]
+        if analysis.counters is not None:
+            header.append("# Delays (s) = counter x loop duration, with a loop duration of "
+                          "{:g} s".format(analysis.loop_duration))
+            header.append("# Counters (one per plane): {}".format(
+                ", ".join(str(int(c)) for c in analysis.counters)))
         if analysis.mode == CPMG:
             header.append("# T relax (s): {:g}. The first plane is the reference (I0).".format(analysis.t_relax))
         if self.save_region is not None:
@@ -2493,12 +3148,18 @@ class Pseudo3DFitWindow(wx.Frame):
 
         with open(os.path.join(folder, "intensities.txt"), "w") as file:
             file.write("\n".join(header) + "\n")
-            columns = ["Plane", "Value"]
+            columns = ["Plane"]
+            if analysis.counters is not None:
+                columns.append("Counter")
+            columns.append("Delay (s)" if analysis.mode == RELAXATION else "nu_CPMG (Hz)")
             for p in indexes:
                 columns += [str(result.names[p]), str(result.names[p]) + "_error"]
             file.write("\t".join(columns) + "\n")
             for z in range(self.nz):
-                line = [str(z + 1), "{:g}".format(analysis.values[z])]
+                line = [str(z + 1)]
+                if analysis.counters is not None:
+                    line.append(str(int(analysis.counters[z])))
+                line.append("{:g}".format(analysis.values[z]))
                 for p in indexes:
                     line += [format_number(analysis.intensities[p, z], 8),
                              format_number(analysis.errors[p, z], 6)]
