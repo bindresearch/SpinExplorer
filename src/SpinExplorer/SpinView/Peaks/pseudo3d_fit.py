@@ -12,6 +12,14 @@ import datetime
 import warnings
 import copy
 
+import sys
+import json
+import glob
+import shutil
+import subprocess
+import threading
+import importlib
+
 import numpy as np
 import wx
 import wx.grid as gridlib
@@ -256,7 +264,84 @@ def peaks_match(a, b):
         if x is not None and not np.array_equal(np.asarray(x, float), np.asarray(y, float),
                                                 equal_nan=True):
             return False
+
+    def flags(peaks):
+        n = len(peaks["peak_name"])
+        values = [bool(v) for v in peaks.get("excluded", [])][:n]
+        return values + [False] * (n - len(values))
+
+    if flags(a) != flags(b):
+        return False
     return True
+
+
+def pad_peaks(peaks):
+    """
+    Make sure every peak has a linewidth entry (None if not fitted) and an
+    exclusion flag (False unless it has been excluded from the fit).
+    """
+    n = len(peaks.get("peak_name", []))
+    for key, default in [("linewidths", None), ("excluded", False)]:
+        values = list(peaks.get(key, []))[:n]
+        values += [default] * (n - len(values))
+        peaks[key] = values
+    return peaks
+
+
+def clean_peak_name(text):
+    """Peak names are split on white space when they are read, so it is replaced."""
+    return re.sub(r"\s+", "_", str(text).strip())
+
+
+def next_peak_name(names):
+    """
+    A name for a new peak: the next number when the peaks are numbered (e.g.
+    after peak picking), otherwise new_1, new_2, ... which are treated as
+    unassigned until they are renamed. Never a name which is already used.
+    """
+    names = [str(n) for n in names]
+    if all(n.isdigit() for n in names):
+        number = max([int(n) for n in names], default=0) + 1
+        while str(number) in names:
+            number += 1
+        return str(number)
+    number = 1
+    while "new_{}".format(number) in names:
+        number += 1
+    return "new_{}".format(number)
+
+
+def excluded_peaks_file(path):
+    """The file next to a peaklist which lists the peaks left out of the fit."""
+    return path + ".excluded"
+
+
+def write_excluded_peaks(path, names, excluded):
+    """Write the excluded peaks of a peaklist, or remove the file if there are none."""
+    chosen = [clean_peak_name(n) for n, e in zip(names, excluded) if e]
+    side = excluded_peaks_file(path)
+    if not chosen:
+        if os.path.exists(side):
+            os.remove(side)
+        return 0
+    with open(side, "w") as file:
+        file.write("# Peaks of {} which are left out of pseudo-3D fits\n".format(
+            os.path.basename(path)))
+        file.write("\n".join(chosen) + "\n")
+    return len(chosen)
+
+
+def read_excluded_peaks(path):
+    """The names of the peaks excluded from the fit, if a list was saved."""
+    side = excluded_peaks_file(path)
+    if not os.path.isfile(side):
+        return set()
+    try:
+        with open(side) as file:
+            return {line.strip() for line in file
+                    if line.strip() and not line.startswith("#")}
+    except OSError:
+        return set()
 
 
 def index_range(values, low, high):
@@ -943,6 +1028,318 @@ def bootstrap_hetnoe(h, samples, rng):
     return h
 
 
+
+
+# --------------------------------------------------------------------------- #
+# ChemEx (CPMG relaxation dispersion)
+# --------------------------------------------------------------------------- #
+
+# ChemEx CPMG modules, with the spin name template which usually suits them
+CHEMEX_EXPERIMENTS = [
+    ("cpmg_15n_tr", "15N TROSY CPMG", "{type}{residue}N-HN"),
+    ("cpmg_15n_ip", "15N in-phase CPMG", "{type}{residue}N-HN"),
+    ("cpmg_15n_ip_0013", "15N in-phase CPMG (0013)", "{type}{residue}N-HN"),
+    ("cpmg_1hn_ap", "1HN anti-phase CPMG", "{type}{residue}HN-N"),
+    ("cpmg_13c_ip", "13C in-phase CPMG", "{type}{residue}C"),
+    ("cpmg_13co_ap", "13CO anti-phase CPMG", "{type}{residue}C"),
+]
+CHEMEX_MODELS = ["2st", "3st"]
+
+CHEMEX_METHOD_DEFAULT = """# ChemEx fitting method (only used when 'Use method file' is ticked)
+[STEP1]
+FIT = ["PB", "KEX_AB", "DW_AB", "R2_A"]
+"""
+
+# Larmor frequency of each nucleus relative to 1H
+GAMMA_RATIOS = {"n_carrier": 0.10133, "c_carrier": 0.25145, "h_carrier": 1.0}
+
+
+def chemex_version():
+    """The installed ChemEx version, or None."""
+    try:
+        from importlib.metadata import version
+        return version("chemex")
+    except Exception:
+        return None
+
+
+def chemex_command():
+    """
+    The command which runs ChemEx with the Python of this application, so that
+    the ChemEx installed alongside SpinExplorer is the one used. None if ChemEx
+    cannot be found.
+    """
+    try:
+        from importlib.metadata import entry_points
+        found = entry_points()
+        scripts = (found.select(group="console_scripts") if hasattr(found, "select")
+                   else found.get("console_scripts", []))
+        for script in scripts:
+            if script.name != "chemex":
+                continue
+            module, _, attribute = script.value.partition(":")
+            code = ("import sys, importlib; f = importlib.import_module({!r})\n"
+                    "for part in {!r}.split('.'): f = getattr(f, part)\n"
+                    "sys.argv[0] = 'chemex'; sys.exit(f())").format(
+                        module.strip(), (attribute.strip() or "main"))
+            return [sys.executable, "-c", code]
+    except Exception:
+        pass
+    executable = shutil.which("chemex")
+    return [executable] if executable else None
+
+
+def find_spectrometer_info(dic):
+    """
+    The 1H Larmor frequency (MHz) and the carriers (ppm) of the 1H, 15N and 13C
+    dimensions from an NMRPipe header, where they can be found.
+    """
+    info = {"h_larmor": None, "n_carrier": None, "c_carrier": None, "h_carrier": None}
+    if not isinstance(dic, dict):
+        return info
+    dims = []
+    for k in range(1, 5):
+        try:
+            obs = float(dic.get("FDF{}OBS".format(k), 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if obs > 1:
+            dims.append((obs, dic.get("FDF{}CAR".format(k))))
+    if not dims:
+        return info
+    h = max(obs for obs, car in dims)
+    info["h_larmor"] = h
+    for obs, car in dims:
+        try:
+            car = float(car)
+        except (TypeError, ValueError):
+            continue
+        for key, ratio in GAMMA_RATIOS.items():
+            if abs(obs / h - ratio) < 0.005 and info[key] is None:
+                info[key] = car
+    return info
+
+
+def chemex_spin_name(name, template):
+    """
+    The ChemEx name of a peak (e.g. 2QH-N or Q2H-N -> Q2N-HN), or None for
+    peaks which are unassigned or minor states.
+    """
+    parsed = parse_peak_name(name)
+    if parsed is None:
+        return None
+    residue, residue_type, suffix = parsed
+    if is_minor_state(suffix):
+        return None
+    return template.format(residue=residue, type=residue_type, suffix=suffix)
+
+
+def toml_value(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        return repr(float(value))
+    return json.dumps(str(value))
+
+
+def read_header_number(lines, pattern):
+    for line in lines:
+        match = re.search(pattern, line)
+        if match:
+            try:
+                return float(match.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+class CPMGDataset:
+    """The intensities of the peaks of one CPMG experiment (one field)."""
+
+    def __init__(self, label, nu, t_relax, names, intensities, errors, source="",
+                 info=None):
+        self.label = label
+        self.nu = np.asarray(nu, dtype=float)
+        self.t_relax = t_relax
+        self.names = list(names)
+        self.intensities = np.asarray(intensities, dtype=float)
+        self.errors = np.asarray(errors, dtype=float)
+        self.source = source
+        info = info or {}
+        self.h_larmor = info.get("h_larmor")
+        self.carrier = info.get("n_carrier")
+        self.pw90 = None
+        self.experiment = CHEMEX_EXPERIMENTS[0][0]
+        self.extra = ""
+
+    @classmethod
+    def from_analysis(cls, label, analysis, result, indexes, info, source="this fit"):
+        if analysis.mode != CPMG:
+            raise ValueError("this is not a CPMG fit")
+        return cls(label, analysis.values, analysis.t_relax,
+                   [result.names[p] for p in indexes],
+                   analysis.intensities[indexes], analysis.errors[indexes],
+                   source=source, info=info)
+
+    @classmethod
+    def from_folder(cls, folder, label):
+        path = find_summary_file(folder)
+        if path is None:
+            raise ValueError("no summary.txt was found in {} or {}".format(
+                folder, os.path.join(folder, "fits")))
+        fit_folder = os.path.dirname(path)
+        with open(path) as file:
+            header = [line for line in file if line.startswith("#")]
+        if not any("CPMG" in line for line in header if "Analysis:" in line):
+            raise ValueError("{} does not hold CPMG fits".format(path))
+
+        intensities_path = os.path.join(fit_folder, "intensities.txt")
+        with open(intensities_path) as file:
+            lines = file.readlines()
+        header += [line for line in lines if line.startswith("#")]
+        table = [line.rstrip("\n").split("\t") for line in lines
+                 if line.strip() and not line.startswith("#")]
+        if len(table) < 2:
+            raise ValueError("{} holds no intensities".format(intensities_path))
+        columns = [c.strip() for c in table[0]]
+        if "nu_CPMG (Hz)" not in columns:
+            raise ValueError("{} has no 'nu_CPMG (Hz)' column".format(intensities_path))
+        nu_column = columns.index("nu_CPMG (Hz)")
+
+        rows = table[1:]
+        nu = [to_float(row[nu_column]) for row in rows]
+        names, intensities, errors = [], [], []
+        for i in range(nu_column + 1, len(columns) - 1, 2):
+            names.append(columns[i])
+            intensities.append([to_float(row[i]) if i < len(row) else np.nan for row in rows])
+            errors.append([to_float(row[i + 1]) if i + 1 < len(row) else np.nan for row in rows])
+
+        info = {
+            "h_larmor": read_header_number(header, r"1H Larmor frequency \(MHz\):\s*([-\d.eE+]+)"),
+            "n_carrier": read_header_number(header, r"15N carrier \(ppm\):\s*([-\d.eE+]+)"),
+        }
+        t_relax = read_header_number(header, r"T relax \(s\):\s*([-\d.eE+]+[\d])")
+        return cls(label, nu, t_relax, names, intensities, errors, source=path, info=info)
+
+    def find_ncyc(self):
+        """
+        The number of CPMG cycles of each plane (nu_CPMG = ncyc / T_relax). The
+        reference plane(s) are written as ncyc = 0.
+        """
+        if not self.t_relax or self.t_relax <= 0:
+            raise ValueError("{}: T relax is not known".format(self.label))
+        reference = np.isclose(self.nu, self.nu[0])
+        raw = self.nu * self.t_relax
+        ncyc = np.rint(raw).astype(int)
+        ncyc[reference] = 0
+        bad = ["plane {} ({:g} Hz gives {:.3f} cycles)".format(z + 1, self.nu[z], raw[z])
+               for z in range(len(self.nu))
+               if not reference[z] and (abs(raw[z] - ncyc[z]) > 0.02 or ncyc[z] <= 0)]
+        if bad:
+            raise ValueError("{}: nu_CPMG x T relax is not a whole number of cycles for {}. "
+                             "Please check T relax and the CPMG frequencies.".format(
+                                 self.label, ", ".join(bad)))
+        return ncyc
+
+
+def write_chemex_profile(path, ncyc, intensities, errors):
+    """A ChemEx CPMG profile: ncyc, intensity and error of each plane."""
+    written = 0
+    with open(path, "w") as file:
+        file.write("# {:>8s} {:>18s} {:>18s}\n".format("ncyc", "intensity", "error"))
+        for n, i, e in zip(ncyc, intensities, errors):
+            if not (np.isfinite(i) and np.isfinite(e) and e > 0):
+                continue
+            file.write("  {:8d} {:18.6e} {:18.6e}\n".format(int(n), i, e))
+            written += 1
+    return written
+
+
+def write_chemex_experiment(path, dataset, data_folder, profiles, error_mode, conditions):
+    lines = [
+        "# Written by SpinExplorer from {}".format(dataset.source),
+        "",
+        "[experiment]",
+        "name = " + toml_value(dataset.experiment),
+        "time_t2 = " + toml_value(float(dataset.t_relax)),
+        "carrier = " + toml_value(float(dataset.carrier)),
+        "pw90 = " + toml_value(float(dataset.pw90)),
+    ]
+    for item in re.split(r"[;\n]+", dataset.extra or ""):
+        if item.strip():
+            lines.append(item.strip())
+    lines += ["", "[conditions]", "h_larmor_frq = " + toml_value(float(dataset.h_larmor))]
+    lines += conditions
+    lines += ["", "[data]",
+              "path = " + toml_value(data_folder.replace("\\", "/") + "/"),
+              "error = " + toml_value(error_mode),
+              "", "  [data.profiles]"]
+    for spin, file_name in profiles:
+        lines.append("  {} = {}".format(json.dumps(spin), json.dumps(file_name)))
+    with open(path, "w") as file:
+        file.write("\n".join(lines) + "\n")
+
+
+def write_chemex_parameters(path, spins, kex, pb, dw):
+    """Starting values: global kex and pB, and dw for every spin."""
+    lines = ["# Initial values written by SpinExplorer", "", "[GLOBAL]",
+             "KEX_AB = " + toml_value(float(kex)), "PB = " + toml_value(float(pb)),
+             "", "[DW_AB]"]
+    for spin in spins:
+        lines.append("{} = {}".format(json.dumps(spin.split("-")[0]), toml_value(float(dw))))
+    with open(path, "w") as file:
+        file.write("\n".join(lines) + "\n")
+
+
+def read_chemex_results(output):
+    """
+    The fitted parameters ChemEx wrote: (file, text, {section: {name: (value,
+    error)}}). The last step's fitted parameter file is used.
+    """
+    candidates = [p for p in glob.glob(os.path.join(output, "**", "*.toml"), recursive=True)
+                  if "Parameters" in p.split(os.sep)]
+    if not candidates:
+        return None
+    fitted = [p for p in candidates if os.path.basename(p).startswith("fitted")]
+    path = sorted(fitted or candidates)[-1]
+    with open(path) as file:
+        text = file.read()
+
+    sections, current = {}, "GLOBAL"
+    for line in text.splitlines():
+        stripped = line.strip()
+        header = re.fullmatch(r"\[\s*([^\]]+?)\s*\]", stripped)
+        if header:
+            current = header.group(1).strip('"')
+            continue
+        match = re.match(
+            r'^"?([^"=\s]+)"?\s*=\s*([-+]?[\d.]+(?:[eE][-+]?\d+)?)'
+            r'(?:\s*#\s*\u00b1?\s*([-+]?[\d.]+(?:[eE][-+]?\d+)?))?', stripped)
+        if match:
+            error = float(match.group(3)) if match.group(3) else np.nan
+            sections.setdefault(current, {})[match.group(1)] = (float(match.group(2)), error)
+    return path, text, sections
+
+
+def open_in_file_browser(path):
+    try:
+        if hasattr(wx, "LaunchDefaultApplication") and wx.LaunchDefaultApplication(path):
+            return
+    except Exception:
+        pass
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception:
+        pass
+
+
 class PseudoDimensionAnalysis:
     """Errors and exponential fits, R2,eff values or hetNOEs for each fitted peak."""
 
@@ -1533,6 +1930,30 @@ class Pseudo3DFitBore(wx.Frame):
             "to add to the selection. A single peak can also be selected by "
             "clicking it (shift-click adds or removes it)."
         )
+        self.add_toggle = wx.ToggleButton(box, label="Add Peaks (a)")
+        self.add_toggle.Bind(
+            wx.EVT_TOGGLEBUTTON,
+            lambda e: self.set_mode("add" if self.add_toggle.GetValue() else None),
+        )
+        self.add_toggle.SetToolTip(
+            "While this is on, clicking the spectrum adds a peak there. The new peak "
+            "is selected so that it can be moved, snapped or renamed straight away."
+        )
+        rename = wx.Button(box, label="Rename Peak (n)")
+        rename.Bind(wx.EVT_BUTTON, self.OnRenamePeak)
+        rename.SetToolTip("Rename the selected peak (double-clicking a peak does the same).")
+        exclude = wx.Button(box, label="Exclude/Include (e)")
+        exclude.Bind(wx.EVT_BUTTON, self.OnToggleExclude)
+        exclude.SetToolTip(
+            "Leave the selected peaks out of the fit, or put them back. Excluded peaks "
+            "are drawn as hollow grey circles and are saved with the peaklist."
+        )
+        self.add_at_max_box = wx.CheckBox(box, -1, "Add at local max")
+        self.add_at_max_box.SetToolTip("Put new peaks on the nearest maximum of the "
+                                       "plane which is shown.")
+        self.name_new_box = wx.CheckBox(box, -1, "Ask for names")
+        self.name_new_box.SetToolTip("Ask for a name for each peak which is added "
+                                     "(e.g. 2QH-N), rather than naming it automatically.")
         self.move_toggle = wx.ToggleButton(box, label="Move Peaks (m)")
         self.move_toggle.Bind(
             wx.EVT_TOGGLEBUTTON,
@@ -1565,12 +1986,18 @@ class Pseudo3DFitBore(wx.Frame):
         fit_selected.Bind(wx.EVT_BUTTON, lambda e: self.run_fit(selected_only=True))
         fit_all = wx.Button(box, label="Fit all peaks")
         fit_all.Bind(wx.EVT_BUTTON, lambda e: self.run_fit(selected_only=False))
-        for item in [self.group_toggle, self.move_toggle, snap, remove, self.undo_button,
-                     clear, self.selection_text, fit_selected, fit_all]:
+        for item in [self.add_toggle, self.group_toggle, self.move_toggle, snap, rename,
+                     exclude, remove, self.undo_button]:
             row2.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        row3 = wx.BoxSizer(wx.HORIZONTAL)
+        for item in [self.add_at_max_box, self.name_new_box, clear, self.selection_text,
+                     fit_selected, fit_all]:
+            row3.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
 
         peaks.Add(row1, 0, wx.ALIGN_CENTER_HORIZONTAL)
         peaks.Add(row2, 0, wx.ALIGN_CENTER_HORIZONTAL)
+        peaks.Add(row3, 0, wx.ALIGN_CENTER_HORIZONTAL)
 
 
         # Pseudo dimension
@@ -1674,6 +2101,12 @@ class Pseudo3DFitBore(wx.Frame):
             "same protein, and give each one a name."
         )
 
+        self.chemex_folders_button = wx.Button(box, label="ChemEx on CPMG fit folders...")
+        self.chemex_folders_button.Bind(
+            wx.EVT_BUTTON, lambda e: self.residue_windows.append(ChemExWindow(self, [])))
+        self.chemex_folders_button.SetToolTip(
+            "Fit saved CPMG fits folders (one per field) with ChemEx without fitting again.")
+
         for item in [self.bootstrap_box, wx.StaticText(box, -1, "Samples:"),
                      self.bootstrap_samples_box, wx.StaticText(box, -1, "Method:"),
                      self.bootstrap_method_choice, wx.StaticText(box, -1, "Seed:"),
@@ -1681,6 +2114,8 @@ class Pseudo3DFitBore(wx.Frame):
             errors.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
         errors.AddSpacer(20)
         errors.Add(self.residue_folders_button, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        errors.AddSpacer(20)
+        errors.Add(self.chemex_folders_button, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
 
 
         for sizer in [display, peaks, pseudo, errors]:
@@ -1691,16 +2126,19 @@ class Pseudo3DFitBore(wx.Frame):
 
     def make_shortcuts(self):
         """Cmd+key on a Mac, Ctrl+key elsewhere (wx.ACCEL_CTRL is Cmd on a Mac)."""
-        ids = {key: wx.NewIdRef() for key in "GMKSRU"}
+        ids = {key: wx.NewIdRef() for key in "GMKSRUANE"}
         self.SetAcceleratorTable(wx.AcceleratorTable(
             [(wx.ACCEL_CTRL, ord(key), ids[key]) for key in ids]
         ))
         self.Bind(wx.EVT_MENU, lambda e: self.toggle_mode("group"), id=ids["G"])
         self.Bind(wx.EVT_MENU, lambda e: self.toggle_mode("move"), id=ids["M"])
+        self.Bind(wx.EVT_MENU, lambda e: self.toggle_mode("add"), id=ids["A"])
         self.Bind(wx.EVT_MENU, self.OnSnapToMaximum, id=ids["K"])
         self.Bind(wx.EVT_MENU, lambda e: self.save_peaklist_as(), id=ids["S"])
         self.Bind(wx.EVT_MENU, self.OnRemovePeaks, id=ids["R"])
         self.Bind(wx.EVT_MENU, self.OnUndo, id=ids["U"])
+        self.Bind(wx.EVT_MENU, self.OnRenamePeak, id=ids["N"])
+        self.Bind(wx.EVT_MENU, self.OnToggleExclude, id=ids["E"])
 
     # ------------------------------------------------------- peak modes ----
 
@@ -1709,8 +2147,8 @@ class Pseudo3DFitBore(wx.Frame):
 
     def set_mode(self, mode):
         """
-        Only one of selecting a group and moving peaks can be on at a time,
-        and neither works while pan or zoom is on, so those are turned off.
+        Only one of adding peaks, selecting a group and moving peaks can be on
+        at a time, and none of them works while pan or zoom is on.
         """
         if mode == "move" and len(self.selected_indexes) == 0:
             message(self, "There are no peaks selected. Please select a peak (click it) "
@@ -1719,6 +2157,7 @@ class Pseudo3DFitBore(wx.Frame):
 
         self.mode = mode
         self.move_start = None
+        self.add_toggle.SetValue(mode == "add")
         self.group_toggle.SetValue(mode == "group")
         self.move_toggle.SetValue(mode == "move")
         if mode is not None:
@@ -2028,10 +2467,20 @@ class Pseudo3DFitBore(wx.Frame):
 
         self.points = None
         if len(self.peaks["peak_name"]) > 0:
-            colours = ["darkviolet" if i in self.selected_indexes else "k"
-                       for i in range(len(self.peaks["peak_name"]))]
+            pad_peaks(self.peaks)
+            faces, edges = [], []
+            for i, excluded in enumerate(self.peaks["excluded"]):
+                colour = "darkviolet" if i in self.selected_indexes else "k"
+                if excluded:
+                    # Hollow: left out of the fit
+                    faces.append("none")
+                    edges.append(colour if i in self.selected_indexes else "grey")
+                else:
+                    faces.append(colour)
+                    edges.append(colour)
             self.points = self.ax.scatter(self.peaks["shift1"], self.peaks["shift2"],
-                                          s=8, c=colours, zorder=3, picker=5)
+                                          s=14, facecolors=faces, edgecolors=edges,
+                                          linewidths=1, zorder=3, picker=5)
         self.annotation = self.ax.annotate("", xy=(0, 0), xytext=(15, 15),
                                            textcoords="offset points",
                                            bbox=dict(boxstyle="round", fc="w"),
@@ -2244,6 +2693,10 @@ class Pseudo3DFitBore(wx.Frame):
             return
         if event.xdata is None:
             return
+        if self.mode == "add":
+            if event.button == 1:
+                self.add_peak_at(event.xdata, event.ydata)
+            return
         if self.mode == "group":
             self.dragger.press(event)
             return
@@ -2251,9 +2704,18 @@ class Pseudo3DFitBore(wx.Frame):
             self.start_move(event)
             return
 
+        index = self.find_clicked_peak(event)
+
+        # Double-clicking a peak renames it
+        if event.dblclick and index is not None:
+            self.selected_indexes = [index]
+            self.selected_region = None
+            self.draw_plane()
+            self.rename_peak(index)
+            return
+
         # Show the trace at the clicked position and select a clicked peak
         self.cross_position = (event.xdata, event.ydata)
-        index = self.find_clicked_peak(event)
         if index is not None:
             self.cross_position = (self.peaks["shift1"][index], self.peaks["shift2"][index])
             if event.key is not None and "shift" in str(event.key).lower():
@@ -2277,7 +2739,10 @@ class Pseudo3DFitBore(wx.Frame):
         index = self.find_clicked_peak(event)
         if index is not None:
             self.annotation.xy = (self.peaks["shift1"][index], self.peaks["shift2"][index])
-            self.annotation.set_text(self.peaks["peak_name"][index])
+            text = self.peaks["peak_name"][index]
+            if self.peaks.get("excluded") and self.peaks["excluded"][index]:
+                text += " (excluded)"
+            self.annotation.set_text(text)
             self.annotation.set_visible(True)
             self.canvas_bore.draw_idle()
         elif self.annotation.get_visible():
@@ -2310,7 +2775,8 @@ class Pseudo3DFitBore(wx.Frame):
 
     # ------------------------------------------------------------- peaks ----
 
-    def set_peaks(self, names, shift1, shift2, source, linewidths=None, path="", saved=False):
+    def set_peaks(self, names, shift1, shift2, source, linewidths=None, path="", saved=False,
+                  excluded=None):
         x, y = self.find_axes()
 
         def fraction_inside(values, axis):
@@ -2335,7 +2801,9 @@ class Pseudo3DFitBore(wx.Frame):
             self.push_undo()
 
         self.peaks = {"peak_name": list(names), "shift1": [float(v) for v in shift1],
-                      "shift2": [float(v) for v in shift2], "linewidths": list(linewidths)}
+                      "shift2": [float(v) for v in shift2], "linewidths": list(linewidths),
+                      "excluded": [bool(e) for e in excluded] if excluded
+                      else [False] * len(names)}
         self.peaklist_file = source
         self.peaklist_path = os.path.abspath(path) if path else ""
         self.saved_peaks = copy.deepcopy(self.peaks) if saved else None
@@ -2391,8 +2859,10 @@ class Pseudo3DFitBore(wx.Frame):
         if len(names) == 0:
             message(self, "No peaks could be read from {}.".format(path))
             return
+        excluded_names = read_excluded_peaks(path)
         self.set_peaks(names, shift1, shift2, path, linewidths=linewidths,
-                       path=path, saved=True)
+                       path=path, saved=True,
+                       excluded=[clean_peak_name(n) in excluded_names for n in names])
 
     def OnPickPeaks(self, event):
         if len(self.peaks["peak_name"]) > 0:
@@ -2525,8 +2995,8 @@ class Pseudo3DFitBore(wx.Frame):
         self.push_undo()
         remove = set(self.selected_indexes)
         keep = [i for i in range(len(self.peaks["peak_name"])) if i not in remove]
-        self.peaks.setdefault("linewidths", [None] * len(self.peaks["peak_name"]))
-        for key in ["peak_name", "shift1", "shift2", "linewidths"]:
+        pad_peaks(self.peaks)
+        for key in ["peak_name", "shift1", "shift2", "linewidths", "excluded"]:
             self.peaks[key] = [self.peaks[key][i] for i in keep]
 
         self.selected_indexes = []
@@ -2536,6 +3006,112 @@ class Pseudo3DFitBore(wx.Frame):
         self.refresh_saved_state()
         self.draw_plane()
         self.draw_trace()
+
+    # ------------------------------------------ adding, renaming, excluding ----
+
+    def find_peak_at(self, x, y):
+        """The name of a peak which falls on the same point of the spectrum, or None."""
+        xs, ys = self.find_axes()
+        i = int(np.argmin(np.abs(xs - x)))
+        j = int(np.argmin(np.abs(ys - y)))
+        for name, a, b in zip(self.peaks["peak_name"], self.peaks["shift1"],
+                              self.peaks["shift2"]):
+            if (int(np.argmin(np.abs(xs - a))), int(np.argmin(np.abs(ys - b)))) == (i, j):
+                return name
+        return None
+
+    def ask_peak_name(self, default, title, exclude_index=None):
+        """Ask for a peak name which is not empty and not used by another peak."""
+        while True:
+            dlg = wx.TextEntryDialog(
+                self, "Peak name (e.g. 2QH-N or Q2H-N, so that it can be plotted "
+                "against residue number):", title, default)
+            ok = dlg.ShowModal() == wx.ID_OK
+            text = dlg.GetValue()
+            dlg.Destroy()
+            if not ok:
+                return None
+            name = clean_peak_name(text)
+            others = [n for i, n in enumerate(self.peaks["peak_name"]) if i != exclude_index]
+            if name == "":
+                message(self, "The peak needs a name.")
+            elif name in others:
+                message(self, "Another peak is already called {}.".format(name))
+            else:
+                return name
+            default = name or default
+
+    def add_peak_at(self, x, y):
+        if self.add_at_max_box.GetValue():
+            xs, ys = self.find_axes()
+            i = int(np.argmin(np.abs(xs - x)))
+            j = int(np.argmin(np.abs(ys - y)))
+            i, j = walk_to_local_maximum(self.find_shown_plane(), i, j)
+            x, y = float(xs[i]), float(ys[j])
+
+        duplicate = self.find_peak_at(x, y)
+        if duplicate is not None:
+            if message(self, "The peak {} is already at this position. Add another peak "
+                       "on top of it?".format(duplicate), "Adding peaks",
+                       wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION) != wx.ID_YES:
+                return
+
+        name = next_peak_name(self.peaks["peak_name"])
+        if self.name_new_box.GetValue():
+            name = self.ask_peak_name(name, "Name of the new peak")
+            if name is None:
+                return
+
+        self.push_undo()
+        pad_peaks(self.peaks)
+        self.peaks["peak_name"].append(name)
+        self.peaks["shift1"].append(float(x))
+        self.peaks["shift2"].append(float(y))
+        self.peaks["linewidths"].append(None)
+        self.peaks["excluded"].append(False)
+
+        self.selected_indexes = [len(self.peaks["peak_name"]) - 1]
+        self.selected_region = None
+        self.cross_position = (float(x), float(y))
+        self.mark_changed()
+        self.draw_plane()
+        self.draw_trace()
+
+    def rename_peak(self, index):
+        old = self.peaks["peak_name"][index]
+        new = self.ask_peak_name(old, "Rename peak {}".format(old), exclude_index=index)
+        if new is None or new == old:
+            return
+        self.push_undo()
+        self.peaks["peak_name"][index] = new
+        self.mark_changed()
+        self.draw_plane()
+
+    def OnRenamePeak(self, event):
+        if self.move_start is not None:
+            return
+        if len(self.selected_indexes) != 1:
+            message(self, "Please select a single peak (click it) to rename. "
+                    "Double-clicking a peak also renames it.")
+            return
+        self.rename_peak(self.selected_indexes[0])
+
+    def OnToggleExclude(self, event):
+        if self.move_start is not None:
+            return
+        if len(self.selected_indexes) == 0:
+            message(self, "There are no peaks selected. Please select the peaks to "
+                    "exclude from (or include in) the fit and try again.")
+            return
+        pad_peaks(self.peaks)
+        flags = [self.peaks["excluded"][i] for i in self.selected_indexes]
+        # Exclude them unless they are all excluded already, in which case include them
+        exclude = not all(flags)
+        self.push_undo()
+        for i in self.selected_indexes:
+            self.peaks["excluded"][i] = exclude
+        self.mark_changed()
+        self.draw_plane()
 
     def on_key(self, event):
         """Delete or backspace over the spectrum removes the selected peaks."""
@@ -2550,7 +3126,10 @@ class Pseudo3DFitBore(wx.Frame):
             text = "No peaks"
         else:
             source = os.path.basename(self.peaklist_file) if self.peaklist_file else "unsaved"
-            text = "{} peaks ({}){}".format(number, source, " *" if self.unsaved_changes else "")
+            excluded = sum(bool(e) for e in self.peaks.get("excluded", []))
+            text = "{} peaks{} ({}){}".format(
+                number, ", {} excluded".format(excluded) if excluded else "", source,
+                " *" if self.unsaved_changes else "")
         self.peaklist_text.SetLabel(text)
         self.peaklist_text.SetToolTip(
             "Unsaved changes, use Save Peaklist As to keep them" if self.unsaved_changes
@@ -2647,6 +3226,9 @@ class Pseudo3DFitBore(wx.Frame):
                 path, self.peaks["peak_name"], self.peaks["shift1"], self.peaks["shift2"],
                 self.find_peak_intensities(plane), self.find_axis_labels(),
                 self.peaks.get("linewidths"))
+            pad_peaks(self.peaks)
+            excluded_count = write_excluded_peaks(path, self.peaks["peak_name"],
+                                                  self.peaks["excluded"])
         except OSError as error:
             message(self, "The peaklist could not be saved as {} ({}).".format(path, error))
             return False
@@ -2662,6 +3244,10 @@ class Pseudo3DFitBore(wx.Frame):
             number, path, plane + 1)
         if fitted > 0:
             text += " {} of them have fitted linewidths.".format(fitted)
+        if excluded_count > 0:
+            text += (" {} peaks are excluded from the fit; they are listed in {} and are "
+                     "excluded again when the peaklist is loaded here.".format(
+                         excluded_count, os.path.basename(excluded_peaks_file(path))))
         message(self, text)
         return True
 
@@ -2683,16 +3269,25 @@ class Pseudo3DFitBore(wx.Frame):
         if len(self.peaks["peak_name"]) == 0:
             message(self, "Please load or pick some 2D peaks first.")
             return
+        pad_peaks(self.peaks)
+        excluded = {i for i, e in enumerate(self.peaks["excluded"]) if e}
         if selected_only:
             if len(self.selected_indexes) == 0:
                 message(self, "Please select peaks first, either with Select Peak Group "
                         "(Cmd/Ctrl+G) or by clicking a peak.")
                 return
-            indexes = sorted(self.selected_indexes)
+            indexes = sorted(i for i in self.selected_indexes if i not in excluded)
             region = self.selected_region
+            if len(indexes) == 0:
+                message(self, "All of the selected peaks are excluded from the fit. Use "
+                        "Exclude/Include (Cmd/Ctrl+E) to include them again.")
+                return
         else:
-            indexes = list(range(len(self.peaks["peak_name"])))
+            indexes = [i for i in range(len(self.peaks["peak_name"])) if i not in excluded]
             region = None
+            if len(indexes) == 0:
+                message(self, "All of the peaks are excluded from the fit.")
+                return
 
         mode = self.find_mode()
         pseudo = self.read_pseudo_values(quiet=False)
@@ -2807,6 +3402,7 @@ class Pseudo3DFitWindow(wx.Frame):
         self.contour_max = np.max(np.abs(result.data)) if result.data.size else 1.0
         # Windows showing the results against residue number
         self.residue_windows = []
+        self.chemex_windows = []
 
         self.panel_fit = wx.Panel(self, -1)
         self.main_fit_sizer = wx.BoxSizer(wx.VERTICAL)
@@ -2980,8 +3576,16 @@ class Pseudo3DFitWindow(wx.Frame):
             "Show the relaxation rates (or hetNOEs) against residue number, hide "
             "residues, show minor states and overlay fit folders from other conditions."
         )
+        self.chemex_button = wx.Button(p, label="Run ChemEx...")
+        self.chemex_button.Bind(wx.EVT_BUTTON, self.OnChemEx)
+        self.chemex_button.Enable(self.analysis.mode == CPMG)
+        self.chemex_button.SetToolTip(
+            "Fit the CPMG profiles with ChemEx (exchange models such as 2st), optionally "
+            "together with saved CPMG fits recorded at other fields."
+        )
         for item in [wx.StaticText(p, -1, "Peak:"), self.peak_choice,
-                     self.region_toggle, clear, update, save, self.residue_button]:
+                     self.region_toggle, clear, update, save, self.residue_button,
+                     self.chemex_button]:
             row2.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
 
         controls.Add(row1, 0, wx.ALIGN_CENTER_HORIZONTAL)
@@ -3246,6 +3850,23 @@ class Pseudo3DFitWindow(wx.Frame):
             return
         self.residue_windows.append(ResiduePlotWindow(self, dataset))
 
+    def OnChemEx(self, event):
+        indexes = [p for p in self.find_peaks_in_region(self.save_region)
+                   if np.isfinite(self.result.shift1[p])]
+        if len(indexes) == 0:
+            message(self, "There are no fitted peaks in the selected region.")
+            return
+        dic = getattr(getattr(self.bore.main_frame, "nmrdata", None), "dic", None)
+        info = find_spectrometer_info(dic)
+        label = "{:.0f}MHz".format(info["h_larmor"]) if info["h_larmor"] else "current"
+        try:
+            dataset = CPMGDataset.from_analysis(label, self.analysis, self.result,
+                                                indexes, info)
+        except ValueError as error:
+            message(self, str(error))
+            return
+        self.chemex_windows.append(ChemExWindow(self, [dataset]))
+
     # -------------------------------------------------------------- save ----
 
     def OnSave(self, event):
@@ -3291,6 +3912,13 @@ class Pseudo3DFitWindow(wx.Frame):
                 ", ".join(str(int(c)) for c in analysis.counters)))
         if analysis.mode == CPMG:
             header.append("# T relax (s): {:g}. The first plane is the reference (I0).".format(analysis.t_relax))
+            dic = getattr(getattr(self.bore.main_frame, "nmrdata", None), "dic", None)
+            info = find_spectrometer_info(dic)
+            if info["h_larmor"]:
+                header.append("# 1H Larmor frequency (MHz): {:.4f}".format(info["h_larmor"]))
+            for key, nucleus in [("n_carrier", "15N"), ("c_carrier", "13C"), ("h_carrier", "1H")]:
+                if info[key] is not None:
+                    header.append("# {} carrier (ppm): {:.4f}".format(nucleus, info[key]))
         if analysis.mode == HETNOE:
             header.append("# Reference plane: {}, saturation plane: {}. NOE = I_sat/I_ref, "
                           "enhancement = (I_sat - I_ref)/I_ref.".format(
@@ -4656,3 +5284,729 @@ class FitFolderDialog(wx.Dialog):
             message(self, "Every data set needs a different name.")
             return
         self.EndModal(wx.ID_OK)
+
+
+
+class ChemExFileEditor(wx.Dialog):
+    """Look at, and change, the ChemEx input files before they are run."""
+
+    def __init__(self, parent, paths):
+        wx.Dialog.__init__(self, parent, title="ChemEx input files", size=(900, 650),
+                           style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        self.paths = paths
+        self.texts = []
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        notebook = wx.Notebook(self)
+        font = wx.Font(10, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
+        for path in paths:
+            with open(path) as file:
+                content = file.read()
+            text = wx.TextCtrl(notebook, value=content,
+                               style=wx.TE_MULTILINE | wx.HSCROLL | wx.TE_RICH2)
+            text.SetFont(font)
+            notebook.AddPage(text, os.path.relpath(path, os.path.dirname(os.path.dirname(path))))
+            self.texts.append(text)
+        sizer.Add(notebook, 1, wx.EXPAND | wx.ALL, 5)
+        buttons = wx.StdDialogButtonSizer()
+        save = wx.Button(self, wx.ID_OK, "Save")
+        save.Bind(wx.EVT_BUTTON, self.on_save)
+        buttons.AddButton(save)
+        buttons.AddButton(wx.Button(self, wx.ID_CANCEL, "Cancel"))
+        buttons.Realize()
+        sizer.Add(buttons, 0, wx.EXPAND | wx.ALL, 5)
+        self.SetSizer(sizer)
+        self.CentreOnParent()
+
+    def on_save(self, event):
+        try:
+            for path, text in zip(self.paths, self.texts):
+                with open(path, "w") as file:
+                    file.write(text.GetValue())
+        except OSError as error:
+            message(self, "The files could not be saved ({}).".format(error))
+            return
+        self.EndModal(wx.ID_OK)
+
+
+class ChemExWindow(wx.Frame):
+    """
+    Write ChemEx input files for CPMG data (one experiment per field), run
+    ChemEx and show what it fitted.
+    """
+
+    COLUMNS = [("Name", 130), ("ChemEx experiment", 150), ("1H field (MHz)", 110),
+               ("Carrier (ppm)", 100), ("pw90 (\u00b5s)", 80), ("T relax (s)", 90),
+               ("Extra [experiment] settings", 220), ("Spins", 60), ("Planes", 60),
+               ("Source", 360)]
+    EDITABLE = 7
+
+    def __init__(self, parent, datasets):
+        displays = (wx.Display(i) for i in range(wx.Display.GetCount()))
+        sizes = [display.GetGeometry().GetSize() for display in displays]
+        self.display_index = max(wx.Display.GetFromWindow(parent), 0)
+        self.display_index_current = self.display_index
+        self.width = int(1.0 * sizes[self.display_index][0])
+        self.height = int(0.875 * sizes[self.display_index][1])
+        wx.Frame.__init__(self, parent=parent, title="ChemEx - CPMG relaxation dispersion",
+                          size=(self.width, self.height))
+
+        self.datasets = list(datasets)
+        self.process = None
+        self.files = None
+        self.files_edited = False
+        self.results = None
+
+        self.panel_chemex = wx.Panel(self, -1)
+        self.main_chemex_sizer = wx.BoxSizer(wx.VERTICAL)
+        self.panel_chemex.SetSizer(self.main_chemex_sizer)
+
+        self.chemex_sizer = self.make_controls()
+        self.main_chemex_sizer.Add(self.chemex_sizer, 0, wx.EXPAND | wx.ALL, 4)
+
+        lower = wx.BoxSizer(wx.HORIZONTAL)
+        left = wx.BoxSizer(wx.VERTICAL)
+        self.log = wx.TextCtrl(self.panel_chemex,
+                               style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL)
+        self.log.SetFont(wx.Font(9, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL,
+                                 wx.FONTWEIGHT_NORMAL))
+        left.Add(wx.StaticText(self.panel_chemex, -1, "ChemEx output:"), 0, wx.ALL, 2)
+        left.Add(self.log, 1, wx.EXPAND)
+        self.result_grid = gridlib.Grid(self.panel_chemex)
+        self.result_grid.CreateGrid(0, 1)
+        self.result_grid.SetRowLabelSize(80)
+        left.Add(wx.StaticText(self.panel_chemex, -1, "Fitted parameters:"), 0, wx.ALL, 2)
+        left.Add(self.result_grid, 1, wx.EXPAND)
+
+        right = wx.BoxSizer(wx.VERTICAL)
+        self.fig_chemex = Figure(layout="constrained")
+        self.canvas_chemex = FigCanvas(self.panel_chemex, -1, self.fig_chemex)
+        self.toolbar_chemex = NavigationToolbar(self.canvas_chemex)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        self.parameter_choice = wx.Choice(self.panel_chemex, choices=[])
+        self.parameter_choice.Bind(wx.EVT_CHOICE, lambda e: self.draw_results())
+        self.global_text = wx.StaticText(self.panel_chemex, -1, "")
+        row.Add(wx.StaticText(self.panel_chemex, -1, "Plot:"), 0,
+                wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        row.Add(self.parameter_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        row.Add(self.global_text, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        right.Add(row, 0)
+        right.Add(self.canvas_chemex, 1, wx.EXPAND)
+        right.Add(self.toolbar_chemex, 0, wx.EXPAND)
+
+        lower.Add(left, 1, wx.EXPAND | wx.ALL, 3)
+        lower.Add(right, 1, wx.EXPAND | wx.ALL, 3)
+        self.main_chemex_sizer.Add(lower, 1, wx.EXPAND)
+
+        self.fill_grid()
+        self.update_status()
+        self.draw_results()
+
+        self.Show()
+        self.Centre()
+        # Resize to ensure that the canvas gets the correct DPI of the current display
+        w, h = self.GetSize()
+        self.SetSize(w + 1, h)
+        self.SetSize(w, h)
+        # Bind method to check/resize the window when the frame is moved
+        self.Bind(wx.EVT_MOVE, self.OnMoveFrame)
+
+        # Bind method to resize the window when the frame is resized
+        self.Bind(wx.EVT_SIZE, self.OnSizeFrame)
+
+        self.Bind(wx.EVT_CLOSE, self.OnClose)
+
+    # ---------------------------------------------------- frame handling ----
+
+    def OnMoveFrame(self, event):
+        # Get the new default display if the frame is moved
+        displays = (wx.Display(i) for i in range(wx.Display.GetCount()))
+        sizes = [display.GetGeometry().GetSize() for display in displays]
+        display_index = wx.Display.GetFromWindow(self)
+        if display_index != wx.NOT_FOUND and display_index != self.display_index_current:
+            self.display_index_current = display_index
+            self.width = int(1.0 * sizes[display_index][0])
+            self.height = int(0.875 * sizes[display_index][1])
+            self.SetSize((self.width, self.height))
+            self.canvas_chemex.SetSize(
+                (
+                    int(self.width * 0.5 * 0.0104),
+                    int((self.height - self.chemex_sizer.GetMinSize()[1] - 100) * 0.0104),
+                )
+            )
+            self.fig_chemex.set_size_inches(
+                self.width * 0.5 * 0.0104,
+                (self.height - self.chemex_sizer.GetMinSize()[1] - 100) * 0.0104,
+            )
+        # Resize to ensure that the canvas gets the correct DPI of the current display
+        w, h = self.GetSize()
+        self.SetSize(w + 1, h)
+        self.SetSize(w, h)
+        self.UpdateChemExFrame()
+
+        event.Skip()
+
+    def OnSizeFrame(self, event):
+        # Get the new frame size
+        self.width, self.height = self.GetSize()
+        self.SetSize((self.width, self.height))
+        self.canvas_chemex.SetSize(
+            (
+                int(self.width * 0.5 * 0.0104),
+                int((self.height - self.chemex_sizer.GetMinSize()[1] - 100) * 0.0104),
+            )
+        )
+        self.fig_chemex.set_size_inches(
+            self.width * 0.5 * 0.0104,
+            (self.height - self.chemex_sizer.GetMinSize()[1] - 100) * 0.0104,
+        )
+        self.UpdateChemExFrame()
+        event.Skip()
+
+    def UpdateChemExFrame(self):
+        self.canvas_chemex.draw()
+        self.canvas_chemex.Refresh()
+        self.canvas_chemex.Update()
+        self.panel_chemex.Refresh()
+        self.panel_chemex.Update()
+
+    # ------------------------------------------------------------ controls --
+
+    def make_controls(self):
+        p = self.panel_chemex
+        sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Installation
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        self.status_text = wx.StaticText(p, -1, "")
+        self.install_button = wx.Button(p, label="Install ChemEx (pip)")
+        self.install_button.Bind(wx.EVT_BUTTON, self.OnInstall)
+        refresh = wx.Button(p, label="Check again")
+        refresh.Bind(wx.EVT_BUTTON, lambda e: self.update_status())
+        for item in [self.status_text, self.install_button, refresh]:
+            row.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        sizer.Add(row, 0)
+
+        # Experiments (one per field)
+        box = wx.StaticBox(p, -1, "Experiments - one per field. Peaks are matched between "
+                           "fields by their ChemEx name (double-click a cell to edit it)")
+        experiments = wx.StaticBoxSizer(box, wx.VERTICAL)
+        self.grid = gridlib.Grid(box)
+        self.grid.CreateGrid(0, len(self.COLUMNS))
+        for column, (name, width) in enumerate(self.COLUMNS):
+            self.grid.SetColLabelValue(column, name)
+            self.grid.SetColSize(column, width)
+        self.grid.SetRowLabelSize(30)
+        self.grid.SetMinSize((-1, 150))
+        self.grid.Bind(gridlib.EVT_GRID_CELL_CHANGED, lambda e: (self.invalidate(), e.Skip()))
+        experiments.Add(self.grid, 1, wx.EXPAND | wx.ALL, 3)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        add = wx.Button(box, label="Add CPMG fit folder(s)...")
+        add.Bind(wx.EVT_BUTTON, self.OnAddFolders)
+        remove = wx.Button(box, label="Remove selected")
+        remove.Bind(wx.EVT_BUTTON, self.OnRemove)
+        row.Add(add, 0, wx.ALL, 3)
+        row.Add(remove, 0, wx.ALL, 3)
+        row.Add(wx.StaticText(box, -1, "Fits of other fields add to the global fit. The "
+                              "field, carrier and pw90 must be right for every experiment."),
+                0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        experiments.Add(row, 0)
+        sizer.Add(experiments, 0, wx.EXPAND | wx.ALL, 3)
+
+        # Fitting options
+        box = wx.StaticBox(p, -1, "Fit")
+        options = wx.StaticBoxSizer(box, wx.VERTICAL)
+        row1, row2 = wx.BoxSizer(wx.HORIZONTAL), wx.BoxSizer(wx.HORIZONTAL)
+        self.template_box = wx.TextCtrl(box, value=CHEMEX_EXPERIMENTS[0][2], size=(150, -1))
+        self.template_box.SetToolTip(
+            "How peak names become ChemEx spin names. {type} and {residue} are taken from "
+            "the peak name (2QH-N or Q2H-N), e.g. {type}{residue}N-HN gives Q2N-HN.")
+        self.model_choice = wx.ComboBox(box, value=CHEMEX_MODELS[0], choices=CHEMEX_MODELS,
+                                        size=(80, -1))
+        self.error_choice = wx.Choice(box, choices=["Intensity errors from this fit",
+                                                    "ChemEx: from duplicates"])
+        self.error_choice.SetSelection(0)
+        self.kex_box = wx.TextCtrl(box, value="500", size=(60, -1))
+        self.pb_box = wx.TextCtrl(box, value="0.05", size=(60, -1))
+        self.dw_box = wx.TextCtrl(box, value="1.0", size=(60, -1))
+        for item in [wx.StaticText(box, -1, "Spin names:"), self.template_box,
+                     wx.StaticText(box, -1, "Model:"), self.model_choice,
+                     wx.StaticText(box, -1, "Errors:"), self.error_choice,
+                     wx.StaticText(box, -1, "Initial kex (1/s):"), self.kex_box,
+                     wx.StaticText(box, -1, "pB:"), self.pb_box,
+                     wx.StaticText(box, -1, "\u0394\u03d6 (ppm):"), self.dw_box]:
+            row1.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+
+        self.temperature_box = wx.TextCtrl(box, value="", size=(50, -1))
+        self.temperature_box.SetToolTip("Sample temperature in \u00b0C, only needed by some "
+                                        "models (leave blank otherwise).")
+        self.deuterated_box = wx.CheckBox(box, -1, "Deuterated (label = 2H)")
+        self.method_box = wx.CheckBox(box, -1, "Use method file")
+        self.method_text = CHEMEX_METHOD_DEFAULT
+        method = wx.Button(box, label="Edit method...")
+        method.Bind(wx.EVT_BUTTON, self.OnEditMethod)
+        self.folder_box = wx.TextCtrl(box, value=os.path.join(os.getcwd(), "chemex"),
+                                      size=(300, -1))
+        browse = wx.Button(box, label="Browse...")
+        browse.Bind(wx.EVT_BUTTON, self.OnBrowse)
+        for control in [self.template_box, self.kex_box, self.pb_box, self.dw_box,
+                        self.temperature_box, self.folder_box]:
+            control.Bind(wx.EVT_TEXT, lambda e: self.invalidate())
+        for item in [wx.StaticText(box, -1, "Temperature (\u00b0C):"), self.temperature_box,
+                     self.deuterated_box, self.method_box, method,
+                     wx.StaticText(box, -1, "Folder:"), self.folder_box, browse]:
+            row2.Add(item, 0, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 3)
+        options.Add(row1, 0)
+        options.Add(row2, 0)
+        sizer.Add(options, 0, wx.EXPAND | wx.ALL, 3)
+
+        # Running
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        buttons = [("Write files", self.OnWrite), ("Edit files...", self.OnEditFiles),
+                   ("Run ChemEx", self.OnRun), ("Stop", self.OnStop),
+                   ("Open output folder", self.OnOpenOutput),
+                   ("Open plots folder", self.OnOpenPlots)]
+        self.run_buttons = {}
+        for label, handler in buttons:
+            button = wx.Button(p, label=label)
+            button.Bind(wx.EVT_BUTTON, handler)
+            row.Add(button, 0, wx.ALL, 3)
+            self.run_buttons[label] = button
+        self.run_buttons["Stop"].Enable(False)
+        sizer.Add(row, 0, wx.ALIGN_CENTER_HORIZONTAL)
+        return sizer
+
+    def update_status(self):
+        importlib.invalidate_caches()
+        version = chemex_version()
+        command = chemex_command()
+        if command is not None:
+            self.status_text.SetLabel("ChemEx {} found.".format(version or ""))
+            self.status_text.SetForegroundColour(wx.Colour(0, 120, 0))
+        else:
+            self.status_text.SetLabel(
+                "ChemEx is not installed for this Python ({}). Install it with "
+                "'pip install chemex' or the button.".format(sys.executable))
+            self.status_text.SetForegroundColour(wx.Colour(180, 0, 0))
+        self.install_button.Enable(command is None and self.process is None)
+        self.panel_chemex.Layout()
+
+    # ------------------------------------------------------------ grid ----
+
+    def fill_grid(self):
+        if self.grid.GetNumberRows() > 0:
+            self.grid.DeleteRows(0, self.grid.GetNumberRows())
+        self.grid.AppendRows(len(self.datasets))
+        template = self.template_box.GetValue()
+        experiment_names = [name for name, text, t in CHEMEX_EXPERIMENTS]
+        for row, d in enumerate(self.datasets):
+            spins = sum(chemex_spin_name(n, template) is not None for n in d.names)
+            values = [d.label, d.experiment, format_number(d.h_larmor, 8),
+                      format_number(d.carrier, 7),
+                      format_number(d.pw90 * 1e6 if d.pw90 else None, 5),
+                      format_number(d.t_relax, 6), d.extra, str(spins), str(len(d.nu)),
+                      d.source]
+            for column, value in enumerate(values):
+                self.grid.SetCellValue(row, column, "" if value == "nan" else value)
+                self.grid.SetReadOnly(row, column, column >= self.EDITABLE)
+            self.grid.SetCellEditor(row, 1, gridlib.GridCellChoiceEditor(
+                experiment_names, allowOthers=True))
+
+    def read_grid(self):
+        """Take the edited cells back into the data sets."""
+        if self.grid.IsCellEditControlEnabled():
+            self.grid.SaveEditControlValue()
+            self.grid.HideCellEditControl()
+        for row, d in enumerate(self.datasets):
+            cell = lambda c: self.grid.GetCellValue(row, c).strip()
+            d.label = cell(0)
+            d.experiment = cell(1)
+            d.h_larmor = to_float(cell(2)) if cell(2) else None
+            d.carrier = to_float(cell(3)) if cell(3) else None
+            d.pw90 = to_float(cell(4)) * 1e-6 if cell(4) else None
+            d.t_relax = to_float(cell(5)) if cell(5) else None
+            d.extra = cell(6)
+
+    def invalidate(self):
+        """The settings have changed, so the files are written again before a run."""
+        if not self.files_edited:
+            self.files = None
+
+    def OnAddFolders(self, event):
+        self.read_grid()
+        multiple = getattr(wx, "DD_MULTIPLE", 0)
+        default = os.path.join(os.getcwd(), "fits")
+        dlg = wx.DirDialog(self, "Select CPMG fits folder(s), one per field",
+                           defaultPath=default if os.path.isdir(default) else os.getcwd(),
+                           style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST | multiple)
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        folders = dlg.GetPaths() if multiple and hasattr(dlg, "GetPaths") else [dlg.GetPath()]
+        dlg.Destroy()
+
+        problems = []
+        for folder in folders:
+            labels = [d.label for d in self.datasets]
+            try:
+                d = CPMGDataset.from_folder(folder, "")
+            except (OSError, ValueError) as error:
+                problems.append("{}: {}".format(folder, error))
+                continue
+            base = ("{:.0f}MHz".format(d.h_larmor) if d.h_larmor else default_label(folder))
+            d.label = make_unique_label(base, labels)
+            if self.datasets:
+                d.experiment = self.datasets[0].experiment
+                d.pw90 = self.datasets[0].pw90
+            self.datasets.append(d)
+        self.fill_grid()
+        self.invalidate()
+        if problems:
+            message(self, "Some folders were not added:\n\n" + "\n".join(problems))
+
+    def OnRemove(self, event):
+        self.read_grid()
+        rows = self.grid.GetSelectedRows() or [self.grid.GetGridCursorRow()]
+        rows = [r for r in rows if 0 <= r < len(self.datasets)]
+        for r in sorted(rows, reverse=True):
+            del self.datasets[r]
+        self.fill_grid()
+        self.invalidate()
+
+    def OnBrowse(self, event):
+        dlg = wx.DirDialog(self, "Folder for the ChemEx files", defaultPath=os.getcwd())
+        if dlg.ShowModal() == wx.ID_OK:
+            self.folder_box.SetValue(os.path.join(dlg.GetPath(), "chemex")
+                                     if not dlg.GetPath().endswith("chemex") else dlg.GetPath())
+        dlg.Destroy()
+
+    def OnEditMethod(self, event):
+        dlg = wx.TextEntryDialog(self, "ChemEx method file (used when 'Use method file' is "
+                                 "ticked):", "Method", self.method_text,
+                                 style=wx.TE_MULTILINE | wx.OK | wx.CANCEL)
+        dlg.SetSize((600, 400))
+        if dlg.ShowModal() == wx.ID_OK:
+            self.method_text = dlg.GetValue()
+            self.invalidate()
+        dlg.Destroy()
+
+    # --------------------------------------------------------- writing ----
+
+    def write_files(self):
+        """Write the ChemEx input files, returning what they are (None on a problem)."""
+        self.read_grid()
+        if len(self.datasets) == 0:
+            message(self, "Please add at least one CPMG data set.")
+            return None
+        labels = [d.label for d in self.datasets]
+        if any(label == "" for label in labels) or len(set(labels)) != len(labels):
+            message(self, "Every experiment needs a different name.")
+            return None
+
+        problems = []
+        for d in self.datasets:
+            if not d.experiment:
+                problems.append("{}: no ChemEx experiment".format(d.label))
+            for value, what in [(d.h_larmor, "1H field"), (d.carrier, "carrier"),
+                                (d.pw90, "pw90"), (d.t_relax, "T relax")]:
+                if value is None or not np.isfinite(value) or (what != "carrier" and value <= 0):
+                    problems.append("{}: the {} is missing".format(d.label, what))
+        try:
+            kex, pb, dw = (float(self.kex_box.GetValue()), float(self.pb_box.GetValue()),
+                           float(self.dw_box.GetValue()))
+        except ValueError:
+            problems.append("the initial kex, pB and \u0394\u03d6 must be numbers")
+        if problems:
+            message(self, "Please fix the following first:\n\n" + "\n".join(problems))
+            return None
+
+        template = self.template_box.GetValue().strip()
+        try:
+            template.format(residue=1, type="A", suffix="")
+        except (KeyError, IndexError, ValueError):
+            message(self, "The spin name template can only use {type}, {residue} and "
+                    "{suffix}.")
+            return None
+
+        base = self.folder_box.GetValue().strip()
+        folders = {k: os.path.join(base, k) for k in ["Experiments", "Data", "Parameters",
+                                                      "Methods"]}
+        error_mode = "file" if self.error_choice.GetSelection() == 0 else "duplicates"
+        conditions = []
+        if self.temperature_box.GetValue().strip():
+            try:
+                conditions.append("temperature = " + toml_value(
+                    float(self.temperature_box.GetValue())))
+            except ValueError:
+                message(self, "The temperature must be a number.")
+                return None
+        if self.deuterated_box.GetValue():
+            conditions.append('label = ["2H"]')
+
+        try:
+            for folder in folders.values():
+                os.makedirs(folder, exist_ok=True)
+            experiment_files, spins_per_set = [], []
+            log = []
+            for d in self.datasets:
+                ncyc = d.find_ncyc()
+                if error_mode == "duplicates" and len(find_duplicate_groups(ncyc)) == 0:
+                    log.append("Warning: {} has no repeated CPMG frequencies, which ChemEx "
+                               "needs for 'duplicates' errors.".format(d.label))
+                data_folder = os.path.join(folders["Data"], safe_file_name(d.label))
+                os.makedirs(data_folder, exist_ok=True)
+                profiles, skipped, seen = [], [], set()
+                for p, name in enumerate(d.names):
+                    spin = chemex_spin_name(name, template)
+                    if spin is None:
+                        skipped.append(name)
+                        continue
+                    if spin in seen:
+                        skipped.append(name + " (repeated)")
+                        continue
+                    file_name = safe_file_name(spin) + ".out"
+                    if write_chemex_profile(os.path.join(data_folder, file_name), ncyc,
+                                            d.intensities[p], d.errors[p]) < 3:
+                        skipped.append(name + " (too few points)")
+                        continue
+                    seen.add(spin)
+                    profiles.append((spin, file_name))
+                path = os.path.join(folders["Experiments"], safe_file_name(d.label) + ".toml")
+                write_chemex_experiment(path, d, os.path.abspath(data_folder), profiles,
+                                        error_mode, conditions)
+                experiment_files.append(path)
+                spins_per_set.append(seen)
+                log.append("{}: {} spins written ({:g} MHz, T relax {:g} s, ncyc {}).".format(
+                    d.label, len(profiles), d.h_larmor, d.t_relax,
+                    ", ".join(str(n) for n in ncyc)))
+                if skipped:
+                    log.append("  left out (unassigned, minor states, ...): " +
+                               ", ".join(skipped))
+
+            spins = sorted(set().union(*spins_per_set))
+            common = set.intersection(*spins_per_set) if spins_per_set else set()
+            if len(self.datasets) > 1:
+                log.append("{} spins in total, {} present at every field.".format(
+                    len(spins), len(common)))
+            parameters = os.path.join(folders["Parameters"], "parameters.toml")
+            write_chemex_parameters(parameters, spins, kex, pb, dw)
+            method = None
+            if self.method_box.GetValue():
+                method = os.path.join(folders["Methods"], "method.toml")
+                with open(method, "w") as file:
+                    file.write(self.method_text)
+        except ValueError as error:
+            message(self, str(error))
+            return None
+        except OSError as error:
+            message(self, "The ChemEx files could not be written ({}).".format(error))
+            return None
+
+        if not spins:
+            message(self, "None of the peaks could be given a ChemEx name. Peak names "
+                    "need a residue number and type, e.g. 2QH-N or Q2H-N.")
+            return None
+
+        self.append_log("\n".join(["Wrote the ChemEx files in " + base] + log) + "\n")
+        self.files = {"base": base, "experiments": experiment_files,
+                      "parameters": parameters, "method": method,
+                      "output": os.path.join(base, "Output")}
+        self.files_edited = False
+        return self.files
+
+    def OnWrite(self, event):
+        self.write_files()
+
+    def OnEditFiles(self, event):
+        if self.files is None and self.write_files() is None:
+            return
+        paths = self.files["experiments"] + [self.files["parameters"]]
+        if self.files["method"]:
+            paths.append(self.files["method"])
+        dlg = ChemExFileEditor(self, paths)
+        if dlg.ShowModal() == wx.ID_OK:
+            self.files_edited = True
+            self.append_log("The edited ChemEx files have been saved; they are used as "
+                            "they are for the next run.\n")
+        dlg.Destroy()
+
+    # --------------------------------------------------------- running ----
+
+    def append_log(self, text):
+        try:
+            self.log.AppendText(text)
+        except RuntimeError:
+            pass
+
+    def run_process(self, command, cwd, on_finish):
+        environment = dict(os.environ, PYTHONUNBUFFERED="1", NO_COLOR="1", TERM="dumb")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        try:
+            self.process = subprocess.Popen(
+                command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, env=environment, creationflags=flags)
+        except OSError as error:
+            message(self, "The command could not be started ({}).".format(error))
+            self.process = None
+            return
+        self.set_running(True)
+
+        def reader(process):
+            for line in process.stdout:
+                wx.CallAfter(self.append_log, line)
+            code = process.wait()
+            wx.CallAfter(self.finish_process, code, on_finish)
+
+        threading.Thread(target=reader, args=(self.process,), daemon=True).start()
+
+    def finish_process(self, code, on_finish):
+        self.process = None
+        self.set_running(False)
+        on_finish(code)
+
+    def set_running(self, running):
+        for label, button in self.run_buttons.items():
+            button.Enable(running if label == "Stop" else not running)
+        self.install_button.Enable(not running and chemex_command() is None)
+
+    def OnInstall(self, event):
+        if message(self, "Install ChemEx with pip into the Python environment of "
+                   "SpinExplorer?\n\n{} -m pip install chemex".format(sys.executable),
+                   style=wx.YES_NO) != wx.ID_YES:
+            return
+        self.append_log("Installing ChemEx...\n")
+        self.run_process([sys.executable, "-m", "pip", "install", "chemex"], os.getcwd(),
+                         lambda code: (self.append_log("pip finished with code {}\n".format(code)),
+                                       self.update_status()))
+
+    def OnRun(self, event):
+        command = chemex_command()
+        if command is None:
+            message(self, "ChemEx is not installed. Install it with 'pip install chemex' "
+                    "(or the Install button) and try again.")
+            return
+        if self.files is None or not self.files_edited:
+            if self.write_files() is None:
+                return
+        files = self.files
+        model = self.model_choice.GetValue().strip() or "2st"
+
+        if os.path.isdir(files["output"]):
+            if message(self, "{} already holds ChemEx results. Replace them?".format(
+                    files["output"]), style=wx.YES_NO) != wx.ID_YES:
+                return
+            shutil.rmtree(files["output"], ignore_errors=True)
+
+        arguments = ["fit", "-e"] + files["experiments"] + ["-p", files["parameters"]]
+        if files["method"]:
+            arguments += ["-m", files["method"]]
+        arguments += ["-d", model, "-o", files["output"]]
+        self.append_log("\n$ chemex " + " ".join(arguments) + "\n")
+        self.run_process(command + arguments, files["base"], self.on_run_finished)
+
+    def on_run_finished(self, code):
+        if code != 0:
+            self.append_log("\nChemEx stopped with code {}. See the messages above.\n".format(code))
+            return
+        self.append_log("\nChemEx finished.\n")
+        self.results = read_chemex_results(self.files["output"])
+        if self.results is None:
+            message(self, "ChemEx finished, but no fitted parameter file was found in {}."
+                    .format(self.files["output"]))
+            return
+        self.append_log("Fitted parameters read from {}\n".format(self.results[0]))
+        self.show_results()
+
+    def OnStop(self, event):
+        if self.process is not None:
+            self.process.terminate()
+            self.append_log("\nStopping...\n")
+
+    def OnOpenOutput(self, event):
+        folder = self.files["base"] if self.files else self.folder_box.GetValue()
+        if os.path.isdir(folder):
+            open_in_file_browser(folder)
+
+    def OnOpenPlots(self, event):
+        output = (self.files or {}).get("output") or os.path.join(
+            self.folder_box.GetValue(), "Output")
+        plots = sorted(p for p in glob.glob(os.path.join(output, "**", "Plot*"), recursive=True)
+                       if os.path.isdir(p))
+        if not plots:
+            message(self, "No ChemEx plots were found in {}.".format(output))
+            return
+        open_in_file_browser(plots[-1])
+
+    # --------------------------------------------------------- results ----
+
+    def show_results(self):
+        path, text, sections = self.results
+        global_values = sections.get("GLOBAL", {})
+        self.global_text.SetLabel("   ".join(
+            "{} = {}".format(name, format_with_error(*values))
+            for name, values in global_values.items()))
+
+        parameters = [s for s in sections if s != "GLOBAL"]
+        spins = sorted({spin for s in parameters for spin in sections[s]},
+                       key=lambda spin: (parse_peak_name(spin) or (10 ** 9, "", ""))[0])
+        grid = self.result_grid
+        if grid.GetNumberRows():
+            grid.DeleteRows(0, grid.GetNumberRows())
+        if grid.GetNumberCols():
+            grid.DeleteCols(0, grid.GetNumberCols())
+        grid.AppendCols(max(len(parameters), 1))
+        grid.AppendRows(len(spins))
+        for c, parameter in enumerate(parameters):
+            grid.SetColLabelValue(c, parameter)
+        for r, spin in enumerate(spins):
+            grid.SetRowLabelValue(r, spin)
+            for c, parameter in enumerate(parameters):
+                values = sections[parameter].get(spin)
+                grid.SetCellValue(r, c, format_with_error(*values) if values else "")
+                grid.SetReadOnly(r, c, True)
+        grid.AutoSizeColumns()
+
+        self.parameter_choice.SetItems(parameters)
+        if parameters:
+            self.parameter_choice.SetSelection(
+                parameters.index("DW_AB") if "DW_AB" in parameters else 0)
+        self.panel_chemex.Layout()
+        self.draw_results()
+
+    def draw_results(self):
+        self.fig_chemex.clear()
+        ax = self.fig_chemex.add_subplot(111)
+        parameter = self.parameter_choice.GetStringSelection()
+        if self.results is None or not parameter:
+            ax.text(0.5, 0.5, "The fitted parameters are plotted here\nonce ChemEx has run",
+                    ha="center", va="center", transform=ax.transAxes)
+            ax.set_axis_off()
+        else:
+            values = self.results[2].get(parameter, {})
+            points = []
+            for spin, (value, error) in values.items():
+                parsed = parse_peak_name(spin)
+                if parsed is not None:
+                    points.append((parsed[0], value, error, spin))
+            points.sort()
+            if points:
+                x, y, e = (np.array([p[i] for p in points]) for i in range(3))
+                ax.errorbar(x, y, yerr=np.where(np.isfinite(e), e, 0), fmt="o", ms=4,
+                            capsize=2, color="tab:blue")
+                ax.axhline(0, color="grey", lw=0.5)
+            ax.set_xlabel("Residue number")
+            ax.set_ylabel(parameter)
+            ax.set_title("ChemEx: {} ({} spins)".format(parameter, len(points)))
+            ax.grid(alpha=0.3)
+        self.canvas_chemex.draw_idle()
+
+    def OnClose(self, event):
+        if self.process is not None:
+            if message(self, "ChemEx is still running. Stop it and close?",
+                       style=wx.YES_NO) != wx.ID_YES:
+                if event.CanVeto():
+                    event.Veto()
+                    return
+            self.process.terminate()
+        event.Skip()
+
+

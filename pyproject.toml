@@ -28,6 +28,9 @@ dependencies = [
     "scikit-learn==1.9.0"
 ]
 
+[project.optional-dependencies]
+chemex = ["chemex"]
+
 [tool.setuptools]
 package-dir = { "" = "src" }
 
